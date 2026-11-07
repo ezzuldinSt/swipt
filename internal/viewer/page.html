@@ -5,22 +5,38 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Swipt viewer</title>
 <style>
-  /* The page takes the colors of the app it is shown in, so the screen sits on the same surface. */
-  :root { color-scheme: light dark; --bg: #faf9f5; --fg: #3d3d3a; --muted: #87867f; --button: rgba(0, 0, 0, 0.05); --button-hover: rgba(0, 0, 0, 0.09); --border: rgba(0, 0, 0, 0.14); --error: #b33a2e; }
+  /* The page takes the surface color of the chat it is shown beside, so the screen sits on it. */
+  :root {
+    color-scheme: light dark;
+    --bg: #f5f5f4; --fg: #262626; --muted: #7a7a78; --error: #b33a2e;
+    --key-top: #ffffff; --key-bottom: #f0f0ee; --key-edge: #d4d4d0; --key-hover-top: #ffffff; --key-hover-bottom: #e6e6e3;
+    --key-icon: #4a4a48; --key-glow: rgba(255, 255, 255, 0.9); --key-shadow: rgba(0, 0, 0, 0.12);
+  }
   @media (prefers-color-scheme: dark) {
-    :root { --bg: #262624; --fg: #e8e6df; --muted: #9a9893; --button: rgba(255, 255, 255, 0.07); --button-hover: rgba(255, 255, 255, 0.12); --border: rgba(255, 255, 255, 0.14); --error: #f0918b; }
+    :root {
+      --bg: #181818; --fg: #e6e6e6; --muted: #8a8a8a; --error: #f08a7e;
+      --key-top: #343434; --key-bottom: #282828; --key-edge: #3f3f3f; --key-hover-top: #3e3e3e; --key-hover-bottom: #313131;
+      --key-icon: #d8d8d8; --key-glow: rgba(255, 255, 255, 0.07); --key-shadow: rgba(0, 0, 0, 0.45);
+    }
   }
   html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font: 12px system-ui, sans-serif; }
   body { display: flex; flex-direction: column; }
   [hidden] { display: none !important; }
-  #stage { flex: 1; min-height: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 10px; }
-  /* The screen with its buttons down its right side, like the phone's own. */
-  #phone { flex: 1; min-height: 0; display: flex; align-items: flex-start; gap: 8px; max-width: 100%; }
-  .screen { max-width: calc(100vw - 20px - 64px); max-height: 100%; box-shadow: 0 0 0 1px var(--border); touch-action: none; user-select: none; -webkit-user-drag: none; cursor: crosshair; background: #000; }
-  #side { flex: none; width: 56px; display: flex; flex-direction: column; gap: 6px; padding-top: 14px; }
-  button { width: 56px; padding: 6px 0; background: var(--button); color: var(--fg); border: 1px solid var(--border); border-radius: 9px; font: inherit; font-size: 11px; cursor: pointer; }
-  button:hover { background: var(--button-hover); }
-  button:active { background: var(--border); }
+  #stage { flex: 1; min-height: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 12px; box-sizing: border-box; }
+  /* The screen, sized by the script to fit, with the keys held against the middle of its right edge. */
+  #phone { position: relative; flex: none; }
+  .screen { display: block; box-shadow: 0 0 0 1px var(--key-edge), 0 8px 28px var(--key-shadow); touch-action: none; user-select: none; -webkit-user-drag: none; cursor: crosshair; background: #000; }
+  #side { position: absolute; left: 100%; top: 50%; transform: translateY(-50%); display: flex; flex-direction: column; gap: 12px; }
+  .group { display: flex; flex-direction: column; gap: 4px; }
+  button { width: 38px; height: 38px; margin: 0; padding: 0; display: grid; place-items: center; cursor: pointer;
+    background: linear-gradient(180deg, var(--key-top), var(--key-bottom)); color: var(--key-icon);
+    border: 1px solid var(--key-edge); border-left: none; border-radius: 0 11px 11px 0;
+    box-shadow: inset 0 1px 0 var(--key-glow), 0 2px 5px var(--key-shadow);
+    transition: background 0.12s, color 0.12s, transform 0.08s, box-shadow 0.08s; }
+  button:hover { background: linear-gradient(180deg, var(--key-hover-top), var(--key-hover-bottom)); color: var(--fg); }
+  button:active { transform: translateX(1px); background: var(--key-bottom); box-shadow: inset 0 2px 4px var(--key-shadow); }
+  button:focus-visible { outline: 2px solid #6ea8fe; outline-offset: -2px; }
+  button svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
   #status { flex: none; max-width: 100%; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
   #status.error { color: var(--error); }
 </style>
@@ -31,11 +47,17 @@
     <canvas id="canvas" class="screen" hidden></canvas>
     <img id="image" class="screen" alt="The device's screen" draggable="false" hidden>
     <div id="side">
-      <button data-button="home" title="Home">Home</button>
-      <button data-button="appSwitcher" title="App switcher">Apps</button>
-      <button data-button="power" title="Side button">Lock</button>
-      <button data-button="volumeUp" title="Volume up">Vol +</button>
-      <button data-button="volumeDown" title="Volume down">Vol −</button>
+      <div class="group">
+        <button data-button="home" title="Home"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/></svg></button>
+        <button data-button="appSwitcher" title="App switcher"><svg viewBox="0 0 24 24"><rect x="3" y="5" width="8.5" height="14" rx="2"/><rect x="12.5" y="5" width="8.5" height="14" rx="2"/></svg></button>
+      </div>
+      <div class="group">
+        <button data-button="power" title="Side button: lock or wake"><svg viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2.5"/><path d="M8 11V7.5a4 4 0 0 1 8 0V11"/></svg></button>
+      </div>
+      <div class="group">
+        <button data-button="volumeUp" title="Volume up"><svg viewBox="0 0 24 24"><path d="M4 9.5v5h3.2L12 18.5v-13L7.2 9.5H4z"/><path d="M15.5 12h5M18 9.5v5"/></svg></button>
+        <button data-button="volumeDown" title="Volume down"><svg viewBox="0 0 24 24"><path d="M4 9.5v5h3.2L12 18.5v-13L7.2 9.5H4z"/><path d="M15.5 12h5"/></svg></button>
+      </div>
     </div>
   </div>
   <div id="status">Connecting…</div>
@@ -171,6 +193,7 @@
     if (canvas.width !== uprightWidth || canvas.height !== uprightHeight) {
       canvas.width = uprightWidth;
       canvas.height = uprightHeight;
+      fit();
     }
     switch (turns) {
       case 1: context.setTransform(0, 1, -1, 0, uprightWidth, 0); break;
@@ -200,6 +223,7 @@
       const response = await fetch(base + "screen?" + query, { cache: "no-store" });
       if (!response.ok) throw new Error(await response.text());
       jpegSize = await response.json();
+      fit();
     } catch (error) {
       showError("Screen size unavailable: " + error.message);
       setTimeout(loadJPEGSize, 2000);
@@ -241,6 +265,7 @@
       }
       case "screen":
         screen = message;
+        fit();
         break;
       case "pressed":
         presses.push(message.ms);
@@ -297,20 +322,31 @@
     const y = (event.clientY - rect.top) / rect.height * size.height;
     return { x: Math.min(Math.max(x, 0), size.width), y: Math.min(Math.max(y, 0), size.height) };
   };
-  // The screen's corners are rounded like the display's, whose corner radius is cornerPoints
-  // of its 440 points of width (iPhone18,2), so the radius follows the shown size.
+  // The screen is sized to fill the page less the keys at its side and the status under it,
+  // keeping the group centered, and its corners are rounded like the display's, whose corner
+  // radius is cornerPoints of its 440 points of width (iPhone18,2).
   const cornerPoints = 62;
-  const roundCorners = () => {
-    const size = uprightSize();
-    const short = size ? Math.min(size.width, size.height) : 440;
+  const stage = document.getElementById("stage");
+  const phone = document.getElementById("phone");
+  const side = document.getElementById("side");
+  const fit = () => {
+    const size = uprightSize() || { width: 440, height: 956 };
+    const styles = getComputedStyle(stage);
+    const padX = parseFloat(styles.paddingLeft) + parseFloat(styles.paddingRight);
+    const padY = parseFloat(styles.paddingTop) + parseFloat(styles.paddingBottom);
+    const keys = side.offsetWidth;
+    const availableWidth = stage.clientWidth - padX - 2 * keys;
+    const availableHeight = stage.clientHeight - padY - (parseFloat(styles.rowGap) || 0) - status.offsetHeight;
+    const scale = Math.max(0.05, Math.min(availableWidth / size.width, availableHeight / size.height));
+    const width = Math.round(size.width * scale), height = Math.round(size.height * scale);
+    phone.style.marginRight = keys + "px";
     for (const target of [canvas, image]) {
-      const rect = target.getBoundingClientRect();
-      if (rect.width > 0) target.style.borderRadius = (Math.min(rect.width, rect.height) * cornerPoints / short) + "px";
+      target.style.width = width + "px";
+      target.style.height = height + "px";
+      target.style.borderRadius = (Math.min(width, height) * cornerPoints / Math.min(size.width, size.height)) + "px";
     }
   };
-  const resized = new ResizeObserver(roundCorners);
-  resized.observe(canvas);
-  resized.observe(image);
+  new ResizeObserver(fit).observe(stage);
 
   let pointer = null;
   for (const target of [canvas, image]) {
