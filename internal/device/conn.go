@@ -52,6 +52,9 @@ type conn struct {
 
 	software *hid.Client
 
+	// containers are the vended app containers, kept for a run of requests.
+	containers containers
+
 	// lastFront is the application last read as the frontmost one.
 	lastFront atomic.Pointer[accessibility.Front]
 }
@@ -102,6 +105,7 @@ func (c *conn) close() error {
 	c.locationAccess.Lock()
 	c.closeLocation()
 	c.locationAccess.Unlock()
+	c.containers.close()
 	return c.lockState.close()
 }
 

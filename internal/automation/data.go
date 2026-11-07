@@ -23,6 +23,32 @@ type FileInfo struct {
 	Modified  time.Time
 }
 
+// A fileStore is a directory the fs operations work in: a directory on this
+// computer, or an app's container on the device. Names are cleaned paths in
+// the OS's form, and "." is the store itself.
+type fileStore interface {
+	Close() error
+	// describe names the store in messages, as "the data directory of x".
+	describe() string
+	stat(name string) (FileInfo, bool, error)
+	list(name string) ([]FileInfo, error)
+	open(name string) (io.ReadCloser, error)
+	read(name string) ([]byte, error)
+	create(name string) (fileSink, error)
+	write(name string, data []byte) error
+	mkdir(name string) error
+	remove(name string) error
+	copyTo(name string, destination fileStore, target string) error
+	moveTo(name string, destination fileStore, target string) error
+}
+
+// A fileSink takes a file's bytes; Finish ends the write, keeping the file
+// when abort is nil.
+type fileSink interface {
+	io.Writer
+	Finish(abort error) error
+}
+
 type fileRoot struct {
 	root     *os.Root
 	where    string
@@ -56,6 +82,10 @@ func (r *fileRoot) Close() error {
 		return nil
 	}
 	return r.root.Close()
+}
+
+func (r *fileRoot) describe() string {
+	return r.where
 }
 
 func (r *fileRoot) readOnlyError() error {
@@ -144,7 +174,7 @@ func (r *fileRoot) list(name string) ([]FileInfo, error) {
 	return files, nil
 }
 
-func (r *fileRoot) open(name string) (*os.File, error) {
+func (r *fileRoot) open(name string) (io.ReadCloser, error) {
 	if r.root == nil {
 		return nil, FileNotFound(r.where, name)
 	}
@@ -182,7 +212,7 @@ type FileWriter struct {
 	temporary string
 }
 
-func (r *fileRoot) create(name string) (*FileWriter, error) {
+func (r *fileRoot) create(name string) (fileSink, error) {
 	if r.readOnly {
 		return nil, r.readOnlyError()
 	}
@@ -256,7 +286,11 @@ func (r *fileRoot) remove(name string) error {
 	return nil
 }
 
-func (r *fileRoot) copyTo(name string, destination *fileRoot, target string) error {
+func (r *fileRoot) copyTo(name string, store fileStore, target string) error {
+	destination, local := store.(*fileRoot)
+	if !local {
+		return copyFiles(r, name, store, target)
+	}
 	if destination.readOnly {
 		return destination.readOnlyError()
 	}
@@ -295,9 +329,16 @@ func (r *fileRoot) copyTo(name string, destination *fileRoot, target string) err
 	})
 }
 
-func (r *fileRoot) moveTo(name string, destination *fileRoot, target string) error {
+func (r *fileRoot) moveTo(name string, store fileStore, target string) error {
 	if r.readOnly {
 		return r.readOnlyError()
+	}
+	destination, local := store.(*fileRoot)
+	if !local {
+		if err := copyFiles(r, name, store, target); err != nil {
+			return err
+		}
+		return r.remove(name)
 	}
 	if destination.readOnly {
 		return destination.readOnlyError()
@@ -318,6 +359,48 @@ func (r *fileRoot) moveTo(name string, destination *fileRoot, target string) err
 		return err
 	}
 	return r.remove(name)
+}
+
+// copyFiles copies a file or a directory between stores through their reads
+// and writes.
+func copyFiles(source fileStore, name string, destination fileStore, target string) error {
+	info, found, err := source.stat(name)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return E.Cause1(ErrNotFound, E.New("there is no ", strconv.Quote(filepath.ToSlash(name))))
+	}
+	if info.Directory {
+		if err = destination.mkdir(target); err != nil {
+			return err
+		}
+		entries, err := source.list(name)
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			if err = copyFiles(source, filepath.Join(name, entry.Name), destination, filepath.Join(target, entry.Name)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	in, err := source.open(name)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := destination.create(target)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(out, in)
+	if err != nil {
+		_ = out.Finish(err)
+		return err
+	}
+	return out.Finish(nil)
 }
 
 func swipletRoot(swiplet Swiplet, kind string) (*fileRoot, error) {

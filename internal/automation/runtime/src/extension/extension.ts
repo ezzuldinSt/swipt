@@ -4,7 +4,12 @@ import { appIntents } from "./app-intents";
 import { chunk } from "./chunks";
 import { DOMException, failureOf } from "./errors";
 import { AbortController } from "./events";
-import { assets, cacheDirectory, dataDirectory } from "./files";
+import {
+  applicationContainer,
+  assets,
+  cacheDirectory,
+  dataDirectory,
+} from "./files";
 import { Client, CookieJar } from "./http";
 import { preferredLocalizations } from "./localization";
 import { native } from "./native";
@@ -176,6 +181,7 @@ const moduleTable = {
     get assets() {
       return assets();
     },
+    applicationContainer,
   }),
   "@swipt/api/accessibility": () => ({
     __esModule: true,

@@ -347,6 +347,11 @@ func (f *File) Close() error {
 	return err
 }
 
+// Path is the path the file was opened at.
+func (f *File) Path() string {
+	return f.path
+}
+
 // ReadFile reads a whole file.
 func (c *Client) ReadFile(path string) ([]byte, error) {
 	file, err := c.Open(path)

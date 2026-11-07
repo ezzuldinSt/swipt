@@ -70,7 +70,7 @@ func (e *engine) cookieJar(reference jarReference) (*cookieJar, error) {
 		}
 		return &cookieJar{engine: e, memory: store}, nil
 	}
-	at, err := e.fileLocation(reference.Root, reference.Path)
+	at, err := e.fileLocation(context.Background(), reference.Root, reference.Path)
 	if err != nil {
 		return nil, err
 	}
@@ -88,7 +88,7 @@ func (j *cookieJar) update(change func(cookies []storedCookie) []storedCookie) e
 	host := j.engine.host
 	host.cookieAccess.Lock()
 	defer host.cookieAccess.Unlock()
-	at, err := j.engine.fileLocation(j.file.Root, j.file.Path)
+	at, err := j.engine.fileLocation(context.Background(), j.file.Root, j.file.Path)
 	if err != nil {
 		return err
 	}
@@ -101,7 +101,7 @@ func (j *cookieJar) update(change func(cookies []storedCookie) []storedCookie) e
 		return err
 	default:
 		if err = json.Unmarshal(data, &cookies); err != nil {
-			return E.Cause1(ErrInvalid, E.Cause(err, "read the cookies in ", at.root.where))
+			return E.Cause1(ErrInvalid, E.Cause(err, "read the cookies in ", at.root.describe()))
 		}
 		for index := range cookies {
 			normalizeCookie(&cookies[index])
@@ -124,7 +124,7 @@ func (j *cookieJar) clear() error {
 	host := j.engine.host
 	host.cookieAccess.Lock()
 	defer host.cookieAccess.Unlock()
-	at, err := j.engine.fileLocation(j.file.Root, j.file.Path)
+	at, err := j.engine.fileLocation(context.Background(), j.file.Root, j.file.Path)
 	if err != nil {
 		return err
 	}

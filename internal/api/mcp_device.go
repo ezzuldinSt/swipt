@@ -2,14 +2,21 @@ package api
 
 import (
 	"context"
+	"encoding/base64"
+	"errors"
 	"fmt"
+	"path"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/swipt-automation/swipt/internal/coredevice/afc"
 	"github.com/swipt-automation/swipt/internal/coredevice/crashreports"
+	"github.com/swipt-automation/swipt/internal/coredevice/housearrest"
 	"github.com/swipt-automation/swipt/internal/coredevice/ostrace"
 	"github.com/swipt-automation/swipt/internal/device"
 
@@ -63,6 +70,18 @@ func (s *Server) addDeviceTools(server *mcp.Server) {
 		Description: "Read a crash report's .ips text: a JSON header line, then the JSON body with the threads",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 	}, s.crashReport)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "app_files",
+		Title:       "List an app's files",
+		Description: "List a directory in an installed app's sandbox container on the device: its Documents, Library and tmp. The whole container opens for an app the device can debug (a development build); with documents set, the Documents directory alone opens, which an App Store app with file sharing on allows too",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}, s.appFiles)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "app_file",
+		Title:       "Read an app's file",
+		Description: "Read a file in an installed app's sandbox container on the device, as text when it is UTF-8 and as base64 otherwise",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}, s.appFile)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "delete_crash_report",
 		Title:       "Delete a crash report",
@@ -120,6 +139,114 @@ func (s *Server) deleteCrashReport(ctx context.Context, _ *mcp.CallToolRequest, 
 		return nil, nil, err
 	}
 	return textResult("deleted " + input.Name), nil, nil
+}
+
+type appFilesInput struct {
+	BundleID  string `json:"bundleId" jsonschema:"The app's bundle ID"`
+	Path      string `json:"path,omitempty" jsonschema:"A directory in the container, such as Documents or Library/Caches (default: the container itself)"`
+	Documents bool   `json:"documents,omitempty" jsonschema:"Open the Documents directory alone, which an App Store app with file sharing on allows; path is then within Documents"`
+}
+
+type appFileInput struct {
+	BundleID  string `json:"bundleId" jsonschema:"The app's bundle ID"`
+	Path      string `json:"path" jsonschema:"The file's path in the container, such as Documents/notes.txt"`
+	Documents bool   `json:"documents,omitempty" jsonschema:"Open the Documents directory alone, which an App Store app with file sharing on allows; path is then within Documents"`
+}
+
+// appFileLongest bounds what app_file answers as base64.
+const appFileLongest = 1 << 20
+
+var bundleIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+
+// containerPath cleans a path given to the container tools.
+func containerPath(documents bool, name string) (string, error) {
+	cleaned := path.Clean("/" + strings.ReplaceAll(name, `\`, "/"))
+	if strings.Contains(cleaned, "/../") || strings.HasSuffix(cleaned, "/..") {
+		return "", E.New("the path ", strconv.Quote(name), " leaves the container")
+	}
+	if documents {
+		return path.Join(housearrest.DocumentsRoot, cleaned), nil
+	}
+	return cleaned, nil
+}
+
+func (s *Server) appFiles(ctx context.Context, _ *mcp.CallToolRequest, input appFilesInput) (*mcp.CallToolResult, any, error) {
+	phone, err := s.phone()
+	if err != nil {
+		return nil, nil, err
+	}
+	if !bundleIDPattern.MatchString(input.BundleID) {
+		return nil, nil, E.New(strconv.Quote(input.BundleID), " is not a bundle ID")
+	}
+	directory, err := containerPath(input.Documents, input.Path)
+	if err != nil {
+		return nil, nil, err
+	}
+	var lines []string
+	err = phone.Container(ctx, input.BundleID, input.Documents, func(files *afc.Client) error {
+		names, err := files.ReadDirectory(directory)
+		if err != nil {
+			return err
+		}
+		for _, name := range names {
+			info, err := files.Stat(path.Join(directory, name))
+			switch {
+			case err != nil:
+				lines = append(lines, fmt.Sprintf("%-12s %-20s %s", "?", "", name))
+			case info.Directory:
+				lines = append(lines, fmt.Sprintf("%-12s %-20s %s/", "directory", info.Modified.Format("2006-01-02 15:04:05"), name))
+			default:
+				lines = append(lines, fmt.Sprintf("%-12d %-20s %s", info.Size, info.Modified.Format("2006-01-02 15:04:05"), name))
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, nil, containerToolError(input.Documents, err)
+	}
+	if len(lines) == 0 {
+		return textResult(directory + " is empty"), nil, nil
+	}
+	return textResult(directory + ":\n" + strings.Join(lines, "\n")), nil, nil
+}
+
+func (s *Server) appFile(ctx context.Context, _ *mcp.CallToolRequest, input appFileInput) (*mcp.CallToolResult, any, error) {
+	phone, err := s.phone()
+	if err != nil {
+		return nil, nil, err
+	}
+	if !bundleIDPattern.MatchString(input.BundleID) {
+		return nil, nil, E.New(strconv.Quote(input.BundleID), " is not a bundle ID")
+	}
+	if input.Path == "" {
+		return nil, nil, E.New("path is required")
+	}
+	file, err := containerPath(input.Documents, input.Path)
+	if err != nil {
+		return nil, nil, err
+	}
+	var data []byte
+	err = phone.Container(ctx, input.BundleID, input.Documents, func(files *afc.Client) error {
+		data, err = files.ReadFile(file)
+		return err
+	})
+	if err != nil {
+		return nil, nil, containerToolError(input.Documents, err)
+	}
+	if utf8.Valid(data) {
+		return textResult(string(data)), nil, nil
+	}
+	if len(data) > appFileLongest {
+		return nil, nil, E.New(file, " holds ", len(data), " bytes of binary data; copy it with js to a directory on this computer instead")
+	}
+	return textResult(fmt.Sprintf("%s: %d bytes of binary data, base64:\n%s", file, len(data), base64.StdEncoding.EncodeToString(data))), nil, nil
+}
+
+func containerToolError(documents bool, err error) error {
+	if errors.Is(err, housearrest.ErrRefused) && !documents {
+		return E.Cause(err, "the device opens the whole container of an app it can debug; set documents to open its Documents, which an app with file sharing on allows")
+	}
+	return err
 }
 
 func textResult(text string) *mcp.CallToolResult {

@@ -18,7 +18,13 @@ import {
   takeNative,
 } from "./streams";
 
-type Root = "data" | "assets" | "cache";
+type LocalRoot = "data" | "assets" | "cache";
+
+// An app's container on the device, or its Documents directory alone, by
+// the app's bundle ID.
+type ContainerRoot = `app:${string}` | `documents:${string}`;
+
+type Root = LocalRoot | ContainerRoot;
 
 type BufferSource = ArrayBuffer | ArrayBufferView;
 
@@ -36,13 +42,48 @@ interface Stat {
 const token = Symbol("location");
 const locations = new WeakMap<FileHandle | DirectoryHandle, Location>();
 
-const rootPaths: Record<Root, () => string> = {
+const rootPaths: Record<LocalRoot, () => string> = {
   data: () => native.dataDirectory,
   assets: () => native.assetsDirectory,
   cache: () => native.cacheDirectory,
 };
 
-const rootPath = (root: Root): string => rootPaths[root]().replace(/\/+$/, "");
+const isLocal = (root: Root): root is LocalRoot =>
+  Object.hasOwn(rootPaths, root);
+
+const containerOf = (
+  root: ContainerRoot,
+): { bundleId: string; documents: boolean } => {
+  const [kind, bundleId] = root.split(/:(.*)/s);
+  return { bundleId: bundleId!, documents: kind === "documents" };
+};
+
+const describeRoot = (root: Root): string => {
+  if (isLocal(root)) {
+    return rootPath(root);
+  }
+  const { bundleId, documents } = containerOf(root);
+  return documents
+    ? `the Documents of ${bundleId}`
+    : `the container of ${bundleId}`;
+};
+
+const rootPath = (root: Root): string => {
+  if (!isLocal(root)) {
+    throw new TypeError(
+      `${describeRoot(root)} is on the device; read its files with bytes(), text() or stream(), or copy them to dataDirectory`,
+    );
+  }
+  return rootPaths[root]().replace(/\/+$/, "");
+};
+
+const rootName = (root: Root): string => {
+  if (isLocal(root)) {
+    return nameOf(rootPath(root));
+  }
+  const { bundleId, documents } = containerOf(root);
+  return documents ? "Documents" : bundleId;
+};
 
 const at = (handle: FileHandle | DirectoryHandle): Location =>
   locations.get(handle)!;
@@ -57,8 +98,19 @@ export const pathOf = (handle: FileHandle | DirectoryHandle): string => {
     : `${rootPath(location.root)}/${location.path}`;
 };
 
+const containerURI = (root: ContainerRoot): string => {
+  const { bundleId, documents } = containerOf(root);
+  return `app://${encodeURIComponent(bundleId)}${documents ? "/Documents" : ""}`;
+};
+
 const uriOf = (location: Location, directory: boolean): string =>
-  fileURI(directoryURI(rootPath(location.root)), location.path, directory);
+  fileURI(
+    isLocal(location.root)
+      ? directoryURI(rootPath(location.root))
+      : containerURI(location.root),
+    location.path,
+    directory,
+  );
 
 const call = <T>(name: string, ...args: unknown[]): Promise<T> =>
   invoke<T>(`fs.${name}`, args);
@@ -103,7 +155,8 @@ export class DirectoryHandle {
   }
 
   get name(): string {
-    return nameOf(pathOf(this));
+    const { root, path } = at(this);
+    return path === "" ? rootName(root) : nameOf(path);
   }
 
   file(path: string): FileHandle {
@@ -246,6 +299,36 @@ export const assets = (): DirectoryHandle =>
 
 export const cacheDirectory = (): DirectoryHandle =>
   (cache ??= new DirectoryHandle(token, { root: "cache", path: "" }));
+
+const bundleIdPattern = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+export const applicationContainer = (
+  bundleId: string,
+  options?: { readonly documents?: boolean },
+): DirectoryHandle => {
+  if (typeof bundleId !== "string" || !bundleIdPattern.test(bundleId)) {
+    throw new TypeError(
+      "the bundle ID must be a string of letters, digits, dots, hyphens and underscores",
+    );
+  }
+  if (
+    options !== undefined &&
+    (options === null || typeof options !== "object" || Array.isArray(options))
+  ) {
+    throw new TypeError("expected an options object");
+  }
+  for (const key of Object.keys(options ?? {})) {
+    if (key !== "documents") {
+      throw new TypeError(
+        `unknown option ${JSON.stringify(key)}; the option is documents`,
+      );
+    }
+  }
+  return new DirectoryHandle(token, {
+    root: options?.documents ? `documents:${bundleId}` : `app:${bundleId}`,
+    path: "",
+  });
+};
 
 export const fileOf = (value: unknown, name: string): FileHandle => {
   if (value instanceof FileHandle) {

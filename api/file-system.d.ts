@@ -6,6 +6,26 @@ export declare const dataDirectory: DirectoryHandle;
 export declare const cacheDirectory: DirectoryHandle;
 export declare const assets: DirectoryHandle;
 
+/**
+ * The sandbox container of an installed app on the device: its Documents, Library and tmp, read
+ * and written through the device's house_arrest service. The device opens the whole container of
+ * an app it can debug, a development build; with documents set, it opens the Documents directory
+ * alone, which an App Store app with file sharing on allows too. The handles' uri is
+ * app://BUNDLE-ID/PATH; their files are read with text(), bytes() or stream(), or copied to
+ * dataDirectory, and have no path on this computer.
+ *
+ * @example
+ * const container = applicationContainer("com.example.app");
+ * for (const entry of await container.directory("Documents").list()) {
+ *   console.log(entry.name);
+ * }
+ * const text = await container.file("Library/Preferences/com.example.app.plist").bytes();
+ */
+export declare function applicationContainer(
+  bundleId: string,
+  options?: { readonly documents?: boolean },
+): DirectoryHandle;
+
 export interface FileStat {
   readonly size: number;
   readonly modified: number;
