@@ -36,6 +36,33 @@ export interface SimulatedLocation {
   readonly longitude: number;
 }
 
+/** The os_log types of <os/log.h>, from the least severe: debug, info, default (notice), error and fault. */
+export type LogLevel = "debug" | "info" | "default" | "error" | "fault";
+
+export interface LogEntry {
+  /** Milliseconds since the epoch. */
+  readonly time: number;
+  readonly pid: number;
+  /** The name of the process's executable, such as "MobileSafari". */
+  readonly process: string;
+  readonly level: LogLevel | (string & {});
+  /** The os_log subsystem and category; an NSLog line has none. */
+  readonly subsystem?: string;
+  readonly category?: string;
+  readonly message: string;
+}
+
+export interface LogOptions extends CallOptions {
+  /** Only this process: the name of its executable, or the bundle ID of an installed app, whose extensions count too. */
+  readonly process?: string;
+  /** Only this process ID; the device then sends nothing else. */
+  readonly pid?: number;
+  readonly subsystem?: string;
+  readonly category?: string;
+  /** The least severe level delivered; the default, debug, delivers every level. */
+  readonly level?: LogLevel;
+}
+
 export declare function info(options?: CallOptions): Promise<DeviceInfo>;
 export declare const foregroundApplication: ObservableState<string>;
 export declare const locked: ObservableState<boolean>;
@@ -45,6 +72,17 @@ export declare function unlock(options?: CallOptions): Promise<void>;
 export declare function applicationEvents(
   options?: CallOptions,
 ): AsyncIterable<ApplicationStateEvent>;
+/**
+ * The unified log as it is written: the NSLog and os_log messages of every process, or of the
+ * one picked. Entries arrive in order; a stream read too slowly ends with an error once 1000
+ * entries wait unread, so narrow an idle stream to the app in hand.
+ *
+ * @example
+ * for await (const entry of device.logs({ process: "com.example.app", level: "info" })) {
+ *   console.log(entry.level, entry.subsystem, entry.category, entry.message);
+ * }
+ */
+export declare function logs(options?: LogOptions): AsyncIterable<LogEntry>;
 export declare function installedApplications(
   options?: CallOptions,
 ): Promise<InstalledApplication[]>;

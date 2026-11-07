@@ -131,6 +131,12 @@ func (c *PlistConn) Write(data []byte) (int, error) {
 	return c.conn.Write(data)
 }
 
+// Conn is the connection under the plist framing, for a service that goes on
+// in another format once its plist exchange is over.
+func (c *PlistConn) Conn() net.Conn {
+	return c.conn
+}
+
 func (c *PlistConn) Close() error {
 	return c.conn.Close()
 }

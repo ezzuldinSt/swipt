@@ -58,6 +58,8 @@ func (e *engine) watch(ctx context.Context, kind string, args []json.RawMessage,
 		}
 		go e.host.watchDatabaseChanges(ctx, e.dataOwner(), publish)
 		return nil
+	case "device.logs":
+		return e.watchLogs(ctx, call, publish, ended)
 	case "device.applicationEvents":
 		if err := call.decode(0); err != nil {
 			return err

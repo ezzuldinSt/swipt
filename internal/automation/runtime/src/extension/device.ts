@@ -4,6 +4,8 @@ import type {
   DeviceInfo,
   DisplayState,
   InstalledApplication,
+  LogEntry,
+  LogOptions,
   SimulatedLocation,
 } from "@swipt/api/device";
 
@@ -54,6 +56,14 @@ export const applicationEvents = (options?: Options) =>
     signalOf(check(options, [])),
     "all",
     (value) => Object.freeze(value as ApplicationStateEvent),
+  );
+export const logs = (options?: LogOptions) =>
+  stream<LogEntry>(
+    "device.logs",
+    [optionsOf(options, ["process", "pid", "subsystem", "category", "level"])],
+    signalOf(options),
+    "all",
+    (value) => Object.freeze(value as LogEntry),
   );
 export const installedApplications = (options?: Options) =>
   invoke<InstalledApplication[]>("device.installedApplications", [], {

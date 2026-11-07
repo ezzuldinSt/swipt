@@ -116,8 +116,10 @@ const linked = {
 };
 
 const owners = new Map();
-fs.rmSync("../chunks", { recursive: true, force: true });
-fs.mkdirSync("../chunks");
+// Bun on Windows rejects a relative path through .. in rmSync (EINVAL).
+const chunksDirectory = path.resolve("../chunks");
+fs.rmSync(chunksDirectory, { recursive: true, force: true });
+fs.mkdirSync(chunksDirectory);
 for (const [name, entry] of Object.entries(chunks)) {
   if (core.has(entry)) {
     throw new Error(

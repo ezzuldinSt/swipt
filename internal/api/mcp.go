@@ -63,6 +63,7 @@ func (s *Server) newMCP() (*mcp.Server, http.Handler) {
 		Title:       "Reset the JavaScript session",
 		Description: "Reset the js session",
 	}, s.jsReset)
+	s.addDeviceTools(server)
 	return server, mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{
 		SessionTimeout: mcpSessionIdle,
 	})
