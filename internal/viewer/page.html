@@ -5,32 +5,40 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Swipt viewer</title>
 <style>
-  :root { color-scheme: dark; --bar: 44px; }
-  html, body { margin: 0; height: 100%; background: #111; color: #ddd; font: 13px system-ui, sans-serif; }
+  /* The page takes the colors of the app it is shown in, so the screen sits on the same surface. */
+  :root { color-scheme: light dark; --bg: #faf9f5; --fg: #3d3d3a; --muted: #87867f; --button: rgba(0, 0, 0, 0.05); --button-hover: rgba(0, 0, 0, 0.09); --border: rgba(0, 0, 0, 0.14); --error: #b33a2e; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #262624; --fg: #e8e6df; --muted: #9a9893; --button: rgba(255, 255, 255, 0.07); --button-hover: rgba(255, 255, 255, 0.12); --border: rgba(255, 255, 255, 0.14); --error: #f0918b; }
+  }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font: 12px system-ui, sans-serif; }
   body { display: flex; flex-direction: column; }
   [hidden] { display: none !important; }
-  #bar { height: var(--bar); display: flex; align-items: center; gap: 6px; padding: 0 10px; background: #1b1b1b; border-bottom: 1px solid #2a2a2a; flex: none; }
-  button { background: #2b2b2b; color: #eee; border: 1px solid #3a3a3a; border-radius: 6px; padding: 5px 10px; font: inherit; cursor: pointer; }
-  button:hover { background: #353535; }
-  button:active { background: #444; }
-  #status { margin-left: auto; color: #8a8a8a; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
-  #status.error { color: #e88; }
-  #stage { flex: 1; display: flex; align-items: center; justify-content: center; min-height: 0; padding: 10px; }
-  .screen { max-width: 100%; max-height: 100%; border-radius: 18px; box-shadow: 0 0 0 1px #333; touch-action: none; user-select: none; -webkit-user-drag: none; cursor: crosshair; background: #000; }
+  #stage { flex: 1; min-height: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 10px; }
+  /* The screen with its buttons down its right side, like the phone's own. */
+  #phone { flex: 1; min-height: 0; display: flex; align-items: flex-start; gap: 8px; max-width: 100%; }
+  .screen { max-width: calc(100vw - 20px - 64px); max-height: 100%; box-shadow: 0 0 0 1px var(--border); touch-action: none; user-select: none; -webkit-user-drag: none; cursor: crosshair; background: #000; }
+  #side { flex: none; width: 56px; display: flex; flex-direction: column; gap: 6px; padding-top: 14px; }
+  button { width: 56px; padding: 6px 0; background: var(--button); color: var(--fg); border: 1px solid var(--border); border-radius: 9px; font: inherit; font-size: 11px; cursor: pointer; }
+  button:hover { background: var(--button-hover); }
+  button:active { background: var(--border); }
+  #status { flex: none; max-width: 100%; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+  #status.error { color: var(--error); }
 </style>
 </head>
 <body>
-<div id="bar">
-  <button data-button="home" title="Home">Home</button>
-  <button data-button="appSwitcher" title="App switcher">Apps</button>
-  <button data-button="power" title="Side button">Lock</button>
-  <button data-button="volumeDown" title="Volume down">Vol −</button>
-  <button data-button="volumeUp" title="Volume up">Vol +</button>
-  <span id="status">Connecting…</span>
-</div>
 <div id="stage">
-  <canvas id="canvas" class="screen" hidden></canvas>
-  <img id="image" class="screen" alt="The device's screen" draggable="false" hidden>
+  <div id="phone">
+    <canvas id="canvas" class="screen" hidden></canvas>
+    <img id="image" class="screen" alt="The device's screen" draggable="false" hidden>
+    <div id="side">
+      <button data-button="home" title="Home">Home</button>
+      <button data-button="appSwitcher" title="App switcher">Apps</button>
+      <button data-button="power" title="Side button">Lock</button>
+      <button data-button="volumeUp" title="Volume up">Vol +</button>
+      <button data-button="volumeDown" title="Volume down">Vol −</button>
+    </div>
+  </div>
+  <div id="status">Connecting…</div>
 </div>
 <script>
 (() => {
@@ -289,6 +297,21 @@
     const y = (event.clientY - rect.top) / rect.height * size.height;
     return { x: Math.min(Math.max(x, 0), size.width), y: Math.min(Math.max(y, 0), size.height) };
   };
+  // The screen's corners are rounded like the display's, whose corner radius is cornerPoints
+  // of its 440 points of width (iPhone18,2), so the radius follows the shown size.
+  const cornerPoints = 62;
+  const roundCorners = () => {
+    const size = uprightSize();
+    const short = size ? Math.min(size.width, size.height) : 440;
+    for (const target of [canvas, image]) {
+      const rect = target.getBoundingClientRect();
+      if (rect.width > 0) target.style.borderRadius = (Math.min(rect.width, rect.height) * cornerPoints / short) + "px";
+    }
+  };
+  const resized = new ResizeObserver(roundCorners);
+  resized.observe(canvas);
+  resized.observe(image);
+
   let pointer = null;
   for (const target of [canvas, image]) {
     target.addEventListener("pointerdown", (event) => {
