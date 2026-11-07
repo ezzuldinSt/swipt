@@ -83,6 +83,20 @@ export interface CrashReport {
   readonly termination?: string;
 }
 
+export interface InstallProgress {
+  /**
+   * "Uploading" while the build goes to the device, then the installation proxy's stages, such as
+   * "VerifyingApplication" and "InstallingApplication"; an uninstall has "RemovingApplication".
+   */
+  readonly stage: string;
+  /** 0 to 100, or -1 before the device says. */
+  readonly percent: number;
+}
+
+export interface InstallOptions extends CallOptions {
+  readonly onProgress?: (progress: InstallProgress) => void;
+}
+
 export declare function info(options?: CallOptions): Promise<DeviceInfo>;
 export declare const foregroundApplication: ObservableState<string>;
 export declare const locked: ObservableState<boolean>;
@@ -127,6 +141,26 @@ export declare function applicationIcon(
 export declare function launchApplication(
   bundleId: string,
   options?: CallOptions & { url?: string; restart?: boolean },
+): Promise<void>;
+/**
+ * Installs a build: an .ipa in dataDirectory, cacheDirectory or the assets, or a path in
+ * dataDirectory, signed for this device as a development or ad hoc build. An app that is
+ * installed is replaced, keeping its data. Answers the app the build holds.
+ *
+ * @example
+ * const app = await device.installApplication("builds/Example.ipa", {
+ *   onProgress: ({ stage, percent }) => console.log(stage, percent),
+ * });
+ * await device.launchApplication(app.bundleId);
+ */
+export declare function installApplication(
+  file: FileHandle | string,
+  options?: InstallOptions,
+): Promise<InstalledApplication>;
+/** Removes an app and its data. */
+export declare function uninstallApplication(
+  bundleId: string,
+  options?: InstallOptions,
 ): Promise<void>;
 
 export declare function pasteboard(

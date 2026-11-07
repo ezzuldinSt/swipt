@@ -104,7 +104,7 @@ func (t *timer) release() {
 
 // queuedSubscriptions deliver every value in order; the others deliver the
 // latest.
-var queuedSubscriptions = []string{"device.applicationEvents", "sqlite.changes", "device.logs"}
+var queuedSubscriptions = []string{"device.applicationEvents", "sqlite.changes", "device.logs", "device.install", "device.uninstall"}
 
 type subscription struct {
 	cancel  context.CancelFunc

@@ -216,7 +216,7 @@ func GuestInstall(ctx context.Context, udid, archive, bundleID string) error {
 		return err
 	}
 	defer install.Close()
-	return instproxy.Install(install, staged, bundleID)
+	return instproxy.InstallStaged(install, staged)
 }
 
 // A local network decision is a NEPathRule of the NEPathController with

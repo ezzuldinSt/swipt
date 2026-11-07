@@ -5,13 +5,16 @@ import type {
   DeviceInfo,
   DisplayState,
   InstalledApplication,
+  InstallOptions,
+  InstallProgress,
   LogEntry,
   LogOptions,
   SimulatedLocation,
 } from "@swipt/api/device";
+import type { FileHandle } from "@swipt/api/file-system";
 
 import { invoke, stream } from "./async";
-import { handleOfPath } from "./files";
+import { fileLocation, fileOf, handleOfPath } from "./files";
 import { act, check, optionsOf, signalOf, type Options } from "./options";
 
 const state = <T>(name: string): ObservableState<T> =>
@@ -102,6 +105,61 @@ export const launchApplication = (
     [bundleIdOf(bundleId), optionsOf(options, ["url", "restart"])],
     options,
   );
+
+type InstallEvent =
+  | InstallProgress
+  | { readonly installed: InstalledApplication }
+  | { readonly done: true };
+
+const progressOf = (
+  options: unknown,
+): ((progress: InstallProgress) => void) | undefined => {
+  const { onProgress } = check(options, ["onProgress"]);
+  if (onProgress !== undefined && typeof onProgress !== "function") {
+    throw new TypeError("onProgress must be a function");
+  }
+  return onProgress as ((progress: InstallProgress) => void) | undefined;
+};
+
+export const installApplication = async (
+  file: FileHandle | string,
+  options?: InstallOptions,
+): Promise<InstalledApplication> => {
+  const onProgress = progressOf(options);
+  const location = fileLocation(fileOf(file, "the build"))!;
+  for await (const event of stream<InstallEvent>(
+    "device.install",
+    [location.root, location.path],
+    signalOf(options),
+    "all",
+  )) {
+    if ("installed" in event) {
+      return Object.freeze(event.installed);
+    }
+    if (!("done" in event)) {
+      onProgress?.(Object.freeze(event));
+    }
+  }
+  throw new Error("the installation ended without a result");
+};
+
+export const uninstallApplication = async (
+  bundleId: string,
+  options?: InstallOptions,
+): Promise<void> => {
+  const onProgress = progressOf(options);
+  for await (const event of stream<InstallEvent>(
+    "device.uninstall",
+    [bundleIdOf(bundleId)],
+    signalOf(options),
+    "all",
+  )) {
+    if ("done" in event || "installed" in event) {
+      return;
+    }
+    onProgress?.(Object.freeze(event));
+  }
+};
 
 export const pasteboard = (options?: Options) =>
   invoke<string | null>("device.pasteboard", [], {

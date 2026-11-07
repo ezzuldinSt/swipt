@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"os"
 	"path"
 	"regexp"
 	"strconv"
@@ -82,6 +83,17 @@ func (s *Server) addDeviceTools(server *mcp.Server) {
 		Description: "Read a file in an installed app's sandbox container on the device, as text when it is UTF-8 and as base64 otherwise",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 	}, s.appFile)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "install_app",
+		Title:       "Install a build",
+		Description: "Install an .ipa from this computer on the device, as a development build signed for it; an installed app is replaced, keeping its data",
+	}, s.installApp)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "uninstall_app",
+		Title:       "Uninstall an app",
+		Description: "Remove an app and its data from the device",
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: new(true)},
+	}, s.uninstallApp)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "delete_crash_report",
 		Title:       "Delete a crash report",
@@ -247,6 +259,75 @@ func containerToolError(documents bool, err error) error {
 		return E.Cause(err, "the device opens the whole container of an app it can debug; set documents to open its Documents, which an app with file sharing on allows")
 	}
 	return err
+}
+
+type installAppInput struct {
+	Path string `json:"path" jsonschema:"The .ipa's path on this computer"`
+}
+
+type uninstallAppInput struct {
+	BundleID string `json:"bundleId" jsonschema:"The app's bundle ID"`
+}
+
+// reportProgress sends a request's progress notifications when it asked for
+// them.
+func reportProgress(ctx context.Context, req *mcp.CallToolRequest) func(progress device.InstallProgress) {
+	token := req.Params.GetProgressToken()
+	if token == nil {
+		return func(device.InstallProgress) {}
+	}
+	return func(progress device.InstallProgress) {
+		_ = req.Session.NotifyProgress(ctx, &mcp.ProgressNotificationParams{
+			ProgressToken: token, Progress: float64(max(progress.Percent, 0)), Total: 100, Message: progress.Stage,
+		})
+	}
+}
+
+func (s *Server) installApp(ctx context.Context, req *mcp.CallToolRequest, input installAppInput) (*mcp.CallToolResult, any, error) {
+	phone, err := s.phone()
+	if err != nil {
+		return nil, nil, err
+	}
+	if input.Path == "" {
+		return nil, nil, E.New("path is required")
+	}
+	file, err := os.Open(input.Path)
+	if err != nil {
+		return nil, nil, err
+	}
+	stat, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return nil, nil, err
+	}
+	if stat.IsDir() {
+		_ = file.Close()
+		return nil, nil, E.New(input.Path, " is a directory; install an .ipa")
+	}
+	return mcp.StartTaskFor(ctx, req, func(ctx context.Context, _ *mcp.ServerTask) (*mcp.CallToolResult, any, error) {
+		defer file.Close()
+		info, err := phone.Install(ctx, file, stat.Size(), reportProgress(ctx, req))
+		if err != nil {
+			return nil, nil, err
+		}
+		return textResult(fmt.Sprintf("installed %s: %s %s (%s)", info.BundleID, info.Name, info.Version, info.Build)), nil, nil
+	})
+}
+
+func (s *Server) uninstallApp(ctx context.Context, req *mcp.CallToolRequest, input uninstallAppInput) (*mcp.CallToolResult, any, error) {
+	phone, err := s.phone()
+	if err != nil {
+		return nil, nil, err
+	}
+	if !bundleIDPattern.MatchString(input.BundleID) {
+		return nil, nil, E.New(strconv.Quote(input.BundleID), " is not a bundle ID")
+	}
+	return mcp.StartTaskFor(ctx, req, func(ctx context.Context, _ *mcp.ServerTask) (*mcp.CallToolResult, any, error) {
+		if err := phone.Uninstall(ctx, input.BundleID, reportProgress(ctx, req)); err != nil {
+			return nil, nil, err
+		}
+		return textResult("uninstalled " + input.BundleID), nil, nil
+	})
 }
 
 func textResult(text string) *mcp.CallToolResult {

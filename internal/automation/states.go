@@ -59,7 +59,11 @@ func (e *engine) watch(ctx context.Context, kind string, args []json.RawMessage,
 		go e.host.watchDatabaseChanges(ctx, e.dataOwner(), publish)
 		return nil
 	case "device.logs":
-		return e.watchLogs(ctx, call, publish, ended)
+		return failLater(e.watchLogs(ctx, call, publish, ended), publish)
+	case "device.install":
+		return failLater(e.watchInstall(ctx, call, publish, ended), publish)
+	case "device.uninstall":
+		return failLater(e.watchUninstall(ctx, call, publish, ended), publish)
 	case "device.applicationEvents":
 		if err := call.decode(0); err != nil {
 			return err
@@ -76,6 +80,15 @@ func (e *engine) watch(ctx context.Context, kind string, args []json.RawMessage,
 		return nil
 	}
 	return E.Cause1(ErrInvalid, E.New("unknown subscription ", strconv.Quote(kind)))
+}
+
+// failLater hands a failure to start a subscription to its stream, so that
+// the script gets the error by its name, as it would one from later on.
+func failLater(err error, publish func(any, error)) error {
+	if err != nil {
+		publish(nil, err)
+	}
+	return nil
 }
 
 const (
