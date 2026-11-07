@@ -170,6 +170,11 @@ func (g *Graphics) Acting() func() {
 	return g.shots.act()
 }
 
+// Feed answers the screen's live feed, or nil where the screen is read with screenshots.
+func (g *Graphics) Feed() *feed.Feed {
+	return g.feed
+}
+
 // Frames takes the live feed for a viewer outside the scripts, where the screen is streamed.
 func (g *Graphics) Frames(ctx context.Context) (*feed.Lease, error) {
 	if g.feed == nil {

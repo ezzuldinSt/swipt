@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/swipt-automation/swipt/internal/device"
+	"github.com/swipt-automation/swipt/internal/graphics/feed"
 	"github.com/swipt-automation/swipt/internal/graphics/raster"
 	"github.com/swipt-automation/swipt/internal/log"
 )
@@ -38,12 +39,7 @@ const (
 	jpegQuality  = 75
 	// frameWait bounds the wait for a new frame, so a still screen is sent again now and then
 	// and a closed page is noticed.
-	frameWait = time.Second
-	// The longest gesture taken from the page, and the most samples in it.
-	gestureLimit  = 10 * time.Second
-	sampleLimit   = 600
-	requestLimit  = 64 << 10
-	minimumGap    = 4 * time.Millisecond
+	frameWait     = time.Second
 	buttonTimeout = 15 * time.Second
 )
 
@@ -57,15 +53,41 @@ type Lease interface {
 // Frames opens the live feed.
 type Frames func(ctx context.Context) (Lease, error)
 
+// UnitStream holds the screen's stream open and passes its access units on, for a page that
+// decodes the stream itself.
+type UnitStream interface {
+	Geometry() feed.Geometry
+	// Listen calls listener with every access unit on the feed's decoding goroutine, which it
+	// must not hold up, until the answered function is called.
+	Listen(listener func(*feed.AccessUnit)) func()
+	RequestKeyFrame()
+	Release()
+}
+
+// Units opens the screen's stream for a page.
+type Units func(ctx context.Context) (UnitStream, error)
+
+// Finger is a touch held on the screen (device.HeldTouch).
+type Finger interface {
+	Move(at device.Point)
+	Lift(at device.Point)
+	Done() <-chan struct{}
+	Err() error
+}
+
 // Input acts on the device.
 type Input interface {
-	Touch(ctx context.Context, fingers [][]device.TouchSample) error
+	// Press puts a finger down at once; its events go to the device in order as they come.
+	Press(ctx context.Context, at device.Point) Finger
 	Button(ctx context.Context, name string) error
 }
 
 type Options struct {
+	// Frames gives the decoded frames, which a page that cannot decode the stream gets as JPEG.
 	Frames Frames
-	Input  Input
+	// Units gives the stream itself, which a page decodes with WebCodecs.
+	Units Units
+	Input Input
 	// Token is what every request must carry, as its token query parameter.
 	Token  string
 	Logger log.ContextLogger
@@ -103,8 +125,8 @@ func (v *viewer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		v.stream(w, r)
 	case "/screen":
 		v.screen(w, r)
-	case "/input":
-		v.input(w, r)
+	case "/socket":
+		v.socket(w, r)
 	default:
 		http.NotFound(w, r)
 	}
@@ -132,7 +154,8 @@ func (v *viewer) page(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'")
+	// The host is a loopback one (ServeHTTP), which the socket's address repeats.
+	w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self' ws://"+r.Host+"; frame-ancestors 'none'")
 	_ = page.Execute(w, struct{ Token, Base string }{v.options.Token, Path + "/"})
 }
 
@@ -233,90 +256,6 @@ func writePart(w io.Writer, boundary string, data []byte) error {
 	}
 	_, err := io.WriteString(w, "\r\n--"+boundary+"\r\n")
 	return err
-}
-
-// gesture is what the page sends: a finger's path in points, its times in milliseconds from
-// its first sample, or a button.
-type gesture struct {
-	Kind    string       `json:"kind"`
-	Samples [][3]float64 `json:"samples"`
-	Button  string       `json:"button"`
-}
-
-var buttons = map[string]bool{"home": true, "power": true, "appSwitcher": true, "volumeUp": true, "volumeDown": true}
-
-func (v *viewer) input(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", http.MethodPost)
-		http.Error(w, "input is sent with POST", http.StatusMethodNotAllowed)
-		return
-	}
-	if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
-		http.Error(w, "input is JSON", http.StatusUnsupportedMediaType)
-		return
-	}
-	var it gesture
-	if err := json.NewDecoder(io.LimitReader(r.Body, requestLimit)).Decode(&it); err != nil {
-		http.Error(w, "the input is not valid JSON: "+err.Error(), http.StatusBadRequest)
-		return
-	}
-	var err error
-	switch it.Kind {
-	case "touch":
-		var fingers [][]device.TouchSample
-		if fingers, err = touchPath(it.Samples); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		err = v.options.Input.Touch(r.Context(), fingers)
-	case "button":
-		if !buttons[it.Button] {
-			http.Error(w, "unknown button "+strconv.Quote(it.Button), http.StatusBadRequest)
-			return
-		}
-		ctx, cancel := context.WithTimeout(r.Context(), buttonTimeout)
-		defer cancel()
-		err = v.options.Input.Button(ctx, it.Button)
-	default:
-		http.Error(w, "unknown input "+strconv.Quote(it.Kind), http.StatusBadRequest)
-		return
-	}
-	if err != nil {
-		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-}
-
-// touchPath turns the page's samples into one finger's path: times from 0, never going back,
-// at least minimumGap apart, within gestureLimit; a path of one sample becomes a tap.
-func touchPath(samples [][3]float64) ([][]device.TouchSample, error) {
-	if len(samples) == 0 || len(samples) > sampleLimit {
-		return nil, errors.New("a touch has 1 to " + strconv.Itoa(sampleLimit) + " samples")
-	}
-	path := make([]device.TouchSample, 0, len(samples)+1)
-	start := samples[0][2]
-	var last time.Duration
-	for index, sample := range samples {
-		for _, value := range sample {
-			if math.IsNaN(value) || math.IsInf(value, 0) {
-				return nil, errors.New("a touch sample is not a number")
-			}
-		}
-		at := time.Duration((sample[2] - start) * float64(time.Millisecond))
-		if index > 0 && at < last+minimumGap {
-			at = last + minimumGap
-		}
-		if at > gestureLimit {
-			return nil, errors.New("a touch lasts at most " + gestureLimit.String())
-		}
-		path = append(path, device.TouchSample{X: sample[0], Y: sample[1], T: at})
-		last = at
-	}
-	if len(path) == 1 {
-		path = append(path, device.TouchSample{X: path[0].X, Y: path[0].Y, T: 80 * time.Millisecond})
-	}
-	return [][]device.TouchSample{path}, nil
 }
 
 func queryNumber(r *http.Request, name string, fallback, low, high float64) float64 {

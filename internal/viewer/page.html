@@ -8,14 +8,15 @@
   :root { color-scheme: dark; --bar: 44px; }
   html, body { margin: 0; height: 100%; background: #111; color: #ddd; font: 13px system-ui, sans-serif; }
   body { display: flex; flex-direction: column; }
+  [hidden] { display: none !important; }
   #bar { height: var(--bar); display: flex; align-items: center; gap: 6px; padding: 0 10px; background: #1b1b1b; border-bottom: 1px solid #2a2a2a; flex: none; }
   button { background: #2b2b2b; color: #eee; border: 1px solid #3a3a3a; border-radius: 6px; padding: 5px 10px; font: inherit; cursor: pointer; }
   button:hover { background: #353535; }
   button:active { background: #444; }
-  #status { margin-left: auto; color: #8a8a8a; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #status { margin-left: auto; color: #8a8a8a; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
   #status.error { color: #e88; }
   #stage { flex: 1; display: flex; align-items: center; justify-content: center; min-height: 0; padding: 10px; }
-  #screen { max-width: 100%; max-height: 100%; border-radius: 18px; box-shadow: 0 0 0 1px #333; touch-action: none; user-select: none; -webkit-user-drag: none; cursor: crosshair; background: #000; }
+  .screen { max-width: 100%; max-height: 100%; border-radius: 18px; box-shadow: 0 0 0 1px #333; touch-action: none; user-select: none; -webkit-user-drag: none; cursor: crosshair; background: #000; }
 </style>
 </head>
 <body>
@@ -27,7 +28,10 @@
   <button data-button="volumeUp" title="Volume up">Vol +</button>
   <span id="status">Connecting…</span>
 </div>
-<div id="stage"><img id="screen" alt="The device's screen" draggable="false"></div>
+<div id="stage">
+  <canvas id="canvas" class="screen" hidden></canvas>
+  <img id="image" class="screen" alt="The device's screen" draggable="false" hidden>
+</div>
 <script>
 (() => {
   const token = {{.Token}};
@@ -35,87 +39,301 @@
   // name their path in full.
   const base = {{.Base}};
   const query = "token=" + encodeURIComponent(token);
-  const image = document.getElementById("screen");
+  const canvas = document.getElementById("canvas");
+  const image = document.getElementById("image");
   const status = document.getElementById("status");
-  let size = null;
+  const now = () => performance.timeOrigin + performance.now();
+
+  // The page decodes the device's own stream with WebCodecs ("video"), or shows the frames the
+  // server decoded as JPEG where it cannot ("jpeg").
+  let mode = null;
+  let socket = null;
+  // The screen in points and pixels, as the stream comes before turning; turns is the quarter
+  // turns clockwise that make the newest picture upright.
+  let screen = null;
+  let turns = 0;
+  // The size in points of the JPEG frames, which come upright.
+  let jpegSize = null;
+  let decoder = null;
+  let waitingKey = true;
+  let failures = 0;
+  const pending = new Map();
+  const context = canvas.getContext("2d", { alpha: false, desynchronized: true });
+
+  // The server's clock less this page's, from the ping with the shortest round trip lately.
+  let offset = 0;
+  let bestTrip = Infinity;
+  let bestAt = 0;
+
+  // The newest frames' timings, in milliseconds: from the unit being complete on the server to
+  // its picture drawn (latency), from its first packet (arrival), on the server (server), on the
+  // socket (socket) and in the decoder (decode).
+  const frames = [];
+  window.viewerStats = frames;
+  let errorUntil = 0;
 
   const say = (text, error) => {
     status.textContent = text;
     status.classList.toggle("error", Boolean(error));
   };
+  const showError = (text) => {
+    say(text, true);
+    errorUntil = now() + 4000;
+  };
 
-  const loadSize = async () => {
+  const send = (message) => {
+    if (socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
+  };
+
+  const canDecode = typeof VideoDecoder === "function" && typeof EncodedVideoChunk === "function";
+
+  const closeDecoder = () => {
+    if (decoder && decoder.state !== "closed") decoder.close();
+    decoder = null;
+    pending.clear();
+    waitingKey = true;
+  };
+
+  const decoderFailed = (error) => {
+    closeDecoder();
+    failures++;
+    if (error.name === "NotSupportedError" || failures > 5) {
+      useJPEG("This browser cannot decode the stream (" + error.message + "); showing JPEG frames");
+      return;
+    }
+    // The server sends the configuration again with the next keyframe.
+    send({ t: "key" });
+  };
+
+  const configure = (config) => {
+    closeDecoder();
+    decoder = new VideoDecoder({ output: draw, error: decoderFailed });
+    try {
+      decoder.configure({ codec: config.codec, optimizeForLatency: true, hardwareAcceleration: "prefer-hardware" });
+    } catch (error) {
+      decoderFailed(error);
+    }
+  };
+
+  const sample = (buffer) => {
+    if (mode !== "video") return;
+    const view = new DataView(buffer);
+    if (view.getUint8(0) !== 1) return;
+    const flags = view.getUint8(1);
+    const key = (flags & 1) !== 0;
+    let start = 40;
+    if (flags & 2) {
+      const length = view.getUint16(40);
+      configure(JSON.parse(new TextDecoder().decode(new Uint8Array(buffer, 42, length))));
+      start = 42 + length;
+    }
+    if (!decoder || decoder.state !== "configured") return;
+    if (waitingKey) {
+      if (!key) return;
+      waitingKey = false;
+    }
+    // A decoder that falls behind would add its queue to every frame's delay.
+    if (decoder.decodeQueueSize > 3) {
+      closeDecoder();
+      send({ t: "key" });
+      return;
+    }
+    const sequence = view.getUint32(4);
+    pending.set(sequence, {
+      turns: view.getUint8(2), arrival: view.getFloat64(8), complete: view.getFloat64(16),
+      sent: view.getFloat64(24), received: now(), captured: view.getUint32(32),
+    });
+    decoder.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: sequence, data: new Uint8Array(buffer, start) }));
+  };
+
+  const draw = (frame) => {
+    const info = pending.get(frame.timestamp);
+    for (const sequence of pending.keys()) {
+      if (sequence > frame.timestamp) break;
+      pending.delete(sequence);
+    }
+    if (info) turns = info.turns;
+    const rect = frame.visibleRect;
+    const width = Math.min(rect.width, screen ? screen.pixelWidth : rect.width);
+    const height = Math.min(rect.height, screen ? screen.pixelHeight : rect.height);
+    const [uprightWidth, uprightHeight] = turns % 2 === 1 ? [height, width] : [width, height];
+    if (canvas.width !== uprightWidth || canvas.height !== uprightHeight) {
+      canvas.width = uprightWidth;
+      canvas.height = uprightHeight;
+    }
+    switch (turns) {
+      case 1: context.setTransform(0, 1, -1, 0, uprightWidth, 0); break;
+      case 2: context.setTransform(-1, 0, 0, -1, uprightWidth, uprightHeight); break;
+      case 3: context.setTransform(0, -1, 1, 0, 0, uprightHeight); break;
+      default: context.setTransform(1, 0, 0, 1, 0, 0);
+    }
+    context.drawImage(frame, rect.x, rect.y, width, height, 0, 0, width, height);
+    frame.close();
+    const drawn = now();
+    if (canvas.hidden) {
+      canvas.hidden = false;
+      image.hidden = true;
+    }
+    if (info) {
+      frames.push({
+        at: drawn, latency: drawn + offset - info.complete, arrival: drawn + offset - info.arrival,
+        server: info.sent - info.complete, socket: info.received + offset - info.sent, decode: drawn - info.received,
+        captured: info.captured,
+      });
+      if (frames.length > 600) frames.splice(0, frames.length - 600);
+    }
+  };
+
+  const loadJPEGSize = async () => {
     try {
       const response = await fetch(base + "screen?" + query, { cache: "no-store" });
       if (!response.ok) throw new Error(await response.text());
-      size = await response.json();
+      jpegSize = await response.json();
     } catch (error) {
-      say("Screen size unavailable: " + error.message, true);
-      setTimeout(loadSize, 2000);
+      showError("Screen size unavailable: " + error.message);
+      setTimeout(loadJPEGSize, 2000);
     }
   };
+
+  const showJPEG = () => {
+    image.src = base + "stream?" + query + "&fps=30&scale=1.5&t=" + Date.now();
+  };
+  image.addEventListener("error", () => {
+    if (mode !== "jpeg") return;
+    say("Reconnecting…", true);
+    setTimeout(showJPEG, 1000);
+  });
+
+  const useJPEG = (reason) => {
+    if (mode === "jpeg") return;
+    mode = "jpeg";
+    send({ t: "video", on: false });
+    closeDecoder();
+    canvas.hidden = true;
+    image.hidden = false;
+    loadJPEGSize();
+    showJPEG();
+    if (reason) showError(reason);
+  };
+
+  const control = (message) => {
+    switch (message.t) {
+      case "pong": {
+        const back = now();
+        const trip = back - message.c;
+        if (trip <= bestTrip || back - bestAt > 10000) {
+          bestTrip = trip;
+          bestAt = back;
+          offset = message.s - (message.c + back) / 2;
+        }
+        break;
+      }
+      case "screen":
+        screen = message;
+        break;
+      case "tiled":
+        useJPEG("The stream is tiled; showing JPEG frames");
+        break;
+      case "error":
+        showError(message.message);
+        break;
+    }
+  };
+
+  const ping = () => send({ t: "ping", c: now() });
 
   const connect = () => {
-    image.src = base + "stream?" + query + "&fps=20&scale=1.5&t=" + Date.now();
+    const scheme = location.protocol === "https:" ? "wss://" : "ws://";
+    socket = new WebSocket(scheme + location.host + base + "socket?" + query);
+    socket.binaryType = "arraybuffer";
+    socket.addEventListener("open", () => {
+      bestTrip = Infinity;
+      for (let index = 0; index < 5; index++) setTimeout(ping, index * 50);
+      if (mode === null) mode = canDecode ? "video" : null;
+      if (mode === "video") {
+        send({ t: "video", on: true });
+      } else {
+        mode = null;
+        useJPEG(canDecode ? "" : "This browser has no WebCodecs; showing JPEG frames");
+      }
+    });
+    socket.addEventListener("message", (event) => {
+      if (typeof event.data === "string") control(JSON.parse(event.data));
+      else sample(event.data);
+    });
+    socket.addEventListener("close", () => {
+      closeDecoder();
+      say("Reconnecting…", true);
+      setTimeout(connect, 500);
+    });
   };
-  image.addEventListener("load", () => say("Live"));
-  image.addEventListener("error", () => {
-    say("Reconnecting…", true);
-    setTimeout(connect, 1000);
-  });
+  setInterval(ping, 2000);
 
-  const send = async (body) => {
-    try {
-      const response = await fetch(base + "input?" + query, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      const answer = await response.json().catch(() => ({}));
-      if (!response.ok) say(answer.error || response.statusText, true);
-      else say("Live");
-    } catch (error) {
-      say(error.message, true);
-    }
+  // Pointer positions in the device's points, upright.
+  const uprightSize = () => {
+    if (mode === "jpeg") return jpegSize;
+    if (!screen) return null;
+    return turns % 2 === 1 ? { width: screen.height, height: screen.width } : { width: screen.width, height: screen.height };
   };
-
-  // Map a pointer position to the device's points.
-  const point = (event) => {
-    const rect = image.getBoundingClientRect();
+  const point = (target, event) => {
+    const size = uprightSize();
+    const rect = target.getBoundingClientRect();
     const x = (event.clientX - rect.left) / rect.width * size.width;
     const y = (event.clientY - rect.top) / rect.height * size.height;
-    return [Math.min(Math.max(x, 0), size.width), Math.min(Math.max(y, 0), size.height)];
+    return { x: Math.min(Math.max(x, 0), size.width), y: Math.min(Math.max(y, 0), size.height) };
   };
-
-  let samples = null;
-  let lastMove = 0;
-  image.addEventListener("pointerdown", (event) => {
-    if (!size || event.button !== 0) return;
-    event.preventDefault();
-    image.setPointerCapture(event.pointerId);
-    samples = [[...point(event), event.timeStamp]];
-    lastMove = event.timeStamp;
-  });
-  image.addEventListener("pointermove", (event) => {
-    if (!samples || event.timeStamp - lastMove < 8) return;
-    samples.push([...point(event), event.timeStamp]);
-    lastMove = event.timeStamp;
-  });
-  const finish = (event) => {
-    if (!samples) return;
-    samples.push([...point(event), event.timeStamp]);
-    const gesture = samples;
-    samples = null;
-    send({ kind: "touch", samples: gesture });
-  };
-  image.addEventListener("pointerup", finish);
-  image.addEventListener("pointercancel", () => { samples = null; });
-
-  for (const button of document.querySelectorAll("[data-button]")) {
-    button.addEventListener("click", () => send({ kind: "button", button: button.dataset.button }));
+  let pointer = null;
+  for (const target of [canvas, image]) {
+    target.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0 || pointer !== null || !uprightSize()) return;
+      event.preventDefault();
+      target.setPointerCapture(event.pointerId);
+      pointer = event.pointerId;
+      send({ t: "down", ...point(target, event) });
+    });
+    // pointerrawupdate comes as the pointer moves, before the next frame's pointermove.
+    target.addEventListener("onpointerrawupdate" in target ? "pointerrawupdate" : "pointermove", (event) => {
+      if (event.pointerId !== pointer) return;
+      send({ t: "move", ...point(target, event) });
+    });
+    const up = (event) => {
+      if (event.pointerId !== pointer) return;
+      pointer = null;
+      send({ t: "up", ...point(target, event) });
+    };
+    target.addEventListener("pointerup", up);
+    target.addEventListener("pointercancel", up);
+    target.addEventListener("contextmenu", (event) => event.preventDefault());
   }
 
-  loadSize();
+  for (const button of document.querySelectorAll("[data-button]")) {
+    button.addEventListener("click", () => send({ t: "button", name: button.dataset.button }));
+  }
+
+  const median = (values) => {
+    if (values.length === 0) return NaN;
+    const sorted = [...values].sort((a, b) => a - b);
+    return sorted[Math.floor(sorted.length / 2)];
+  };
+  setInterval(() => {
+    const at = now();
+    if (at < errorUntil || !socket || socket.readyState !== WebSocket.OPEN) return;
+    if (mode === "jpeg") {
+      say("Live (JPEG)");
+      return;
+    }
+    const recent = frames.filter((frame) => frame.at > at - 1000);
+    if (recent.length === 0) {
+      say(frames.length ? "Live · still" : "Waiting for the screen…");
+      return;
+    }
+    const latency = median(recent.map((frame) => frame.latency));
+    say("Live · " + recent.length + " fps · " + latency.toFixed(1) + " ms");
+    status.title = "Median over the last second: " + latency.toFixed(1) + " ms from a frame complete on the server to drawn here, " +
+      median(recent.map((frame) => frame.arrival)).toFixed(1) + " ms from its first packet; decoding " +
+      median(recent.map((frame) => frame.decode)).toFixed(1) + " ms.";
+  }, 250);
+
   connect();
 })();
 </script>

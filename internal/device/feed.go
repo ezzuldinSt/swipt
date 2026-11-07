@@ -367,6 +367,9 @@ func (s *Connection) startFeedStream(ctx context.Context) (*deviceStream, error)
 		return nil, E.Cause(err, "start the device's video")
 	}
 	stream := &deviceStream{ctx: a.owner, device: a.device, stream: video, owner: a}
+	info := video.Info()
+	s.logger.Info("screen feed started: ", info.Width, "x", info.Height, " at ", info.FrameRate, " fps, ", info.TilesPerFrame,
+		" tiles, pixel format ", info.PixelFormat)
 	m.access.Lock()
 	m.failures = 0
 	m.open[stream] = struct{}{}
