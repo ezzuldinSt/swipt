@@ -41,6 +41,9 @@ func init() {
 		"device.unlock": screenAction(func(ctx context.Context, phone *device.Phone, _ *operation) error {
 			return phone.Unlock(ctx)
 		}),
+		"device.crashReports":          deviceCrashReports,
+		"device.crashReport":           deviceCrashReport,
+		"device.deleteCrashReport":     deviceDeleteCrashReport,
 		"device.installedApplications": deviceApps,
 		"device.applicationIcon":       deviceAppIcon,
 		"device.launchApplication":     screenAction(deviceLaunch),

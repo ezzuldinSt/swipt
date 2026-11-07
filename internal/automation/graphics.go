@@ -36,6 +36,7 @@ var (
 
 var readOperations = []string{
 	"device.info", "device.state", "device.installedApplications", "device.applicationIcon", "device.pasteboard",
+	"device.crashReports", "device.crashReport",
 	"accessibility.snapshot", "accessibility.find", "accessibility.changed", "accessibility.hitTest",
 }
 

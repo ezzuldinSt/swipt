@@ -63,6 +63,26 @@ export interface LogOptions extends CallOptions {
   readonly level?: LogLevel;
 }
 
+export interface CrashReport {
+  /** The report's file name, such as "Example-2026-11-07-101112.ips". */
+  readonly name: string;
+  /** The name of the process that crashed. */
+  readonly process: string;
+  readonly bundleId?: string;
+  /** When it crashed, in milliseconds since the epoch; 0 when the report does not say. */
+  readonly date: number;
+  /** Apple's kind of report: "309" for a crash, "298" for a jetsam (memory) event. */
+  readonly bugType?: string;
+  readonly os?: string;
+  /** The app's version, with its build in parentheses. */
+  readonly version?: string;
+  readonly pid?: number;
+  /** The Mach exception and signal, such as "EXC_CRASH (SIGABRT)", with its subtype when there is one. */
+  readonly exception?: string;
+  /** Why the process ended, such as "SIGNAL 6: Abort trap: 6" or a watchdog's explanation. */
+  readonly termination?: string;
+}
+
 export declare function info(options?: CallOptions): Promise<DeviceInfo>;
 export declare const foregroundApplication: ObservableState<string>;
 export declare const locked: ObservableState<boolean>;
@@ -83,6 +103,19 @@ export declare function applicationEvents(
  * }
  */
 export declare function logs(options?: LogOptions): AsyncIterable<LogEntry>;
+/** The device's crash reports, newest first, after it moved pending ones into place. */
+export declare function crashReports(
+  options?: CallOptions,
+): Promise<CrashReport[]>;
+/** A report's text: its JSON header line, then the JSON body of the .ips file. */
+export declare function crashReport(
+  name: string,
+  options?: CallOptions,
+): Promise<string>;
+export declare function deleteCrashReport(
+  name: string,
+  options?: CallOptions,
+): Promise<void>;
 export declare function installedApplications(
   options?: CallOptions,
 ): Promise<InstalledApplication[]>;

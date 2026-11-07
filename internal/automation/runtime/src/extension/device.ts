@@ -1,6 +1,7 @@
 import type { ObservableState } from "@swipt/api";
 import type {
   ApplicationStateEvent,
+  CrashReport,
   DeviceInfo,
   DisplayState,
   InstalledApplication,
@@ -65,6 +66,23 @@ export const logs = (options?: LogOptions) =>
     "all",
     (value) => Object.freeze(value as LogEntry),
   );
+const reportNameOf = (name: unknown): string => {
+  if (typeof name !== "string") {
+    throw new TypeError("the crash report's name must be a string");
+  }
+  return name;
+};
+
+export const crashReports = (options?: Options) =>
+  invoke<CrashReport[]>("device.crashReports", [], {
+    signal: signalOf(check(options, [])),
+  });
+export const crashReport = (name: string, options?: Options) =>
+  invoke<string>("device.crashReport", [reportNameOf(name)], {
+    signal: signalOf(check(options, [])),
+  });
+export const deleteCrashReport = (name: string, options?: Options) =>
+  act("device.deleteCrashReport", [reportNameOf(name)], check(options, []));
 export const installedApplications = (options?: Options) =>
   invoke<InstalledApplication[]>("device.installedApplications", [], {
     signal: signalOf(check(options, [])),
