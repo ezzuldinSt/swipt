@@ -170,6 +170,14 @@ func (g *Graphics) Acting() func() {
 	return g.shots.act()
 }
 
+// Frames takes the live feed for a viewer outside the scripts, where the screen is streamed.
+func (g *Graphics) Frames(ctx context.Context) (*feed.Lease, error) {
+	if g.feed == nil {
+		return nil, E.New("the screen is not streamed here; it is read with screenshots")
+	}
+	return g.feed.Acquire(ctx)
+}
+
 // lease takes the live feed for a screen call, or nothing to read the screen
 // with screenshots.
 func (g *Graphics) lease(ctx context.Context) *feed.Lease {

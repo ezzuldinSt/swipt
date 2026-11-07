@@ -63,6 +63,9 @@ type Options struct {
 	AppVersion string
 	AppBuild   string
 	Shutdown   func()
+	// Viewer, when set, answers the requests under /viewer: a live view of the screen for a
+	// browser on this computer, which checks its own token.
+	Viewer http.Handler
 }
 
 type Server struct {
@@ -124,6 +127,10 @@ func (s *Server) handler(prefix string, credential *Credential) http.Handler {
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == MCPPath {
 			s.serveMCP(w, r, credential)
+			return
+		}
+		if s.options.Viewer != nil && (r.URL.Path == "/viewer" || strings.HasPrefix(r.URL.Path, "/viewer/")) {
+			s.options.Viewer.ServeHTTP(w, r)
 			return
 		}
 		r = r.WithContext(context.WithValue(r.Context(), credentialKey{}, credential))

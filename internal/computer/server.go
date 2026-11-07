@@ -2,6 +2,8 @@ package computer
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net"
@@ -112,23 +114,33 @@ func Run(ctx context.Context, options Options) error {
 		return err
 	}
 	defer connection.Close()
+	screens := graphics.New(graphics.Options{Connection: connection, Logger: options.Logs.NewLogger("graphics")})
 	swiplets := automation.New(automation.Options{
 		Device:     connection.Phone(),
 		Directory:  filepath.Join(directory, swipletsFolder),
 		Caches:     filepath.Join(caches, swipletsFolder),
 		Languages:  Languages(),
 		LogFactory: options.Logs,
-		Graphics:   graphics.New(graphics.Options{Connection: connection, Logger: options.Logs.NewLogger("graphics")}),
+		Graphics:   screens,
 	})
 	swiplets.Start()
 	defer swiplets.Close()
 
 	stop := make(chan struct{})
 	var stopOnce sync.Once
+	// The viewer's token changes at every start; it keeps pages of other sites, which can reach
+	// 127.0.0.1 too, from watching or touching the device.
+	var secret [16]byte
+	if _, err = rand.Read(secret[:]); err != nil {
+		return E.Cause(err, "make the viewer's token")
+	}
+	viewerToken := hex.EncodeToString(secret[:])
+	liveView := newViewer(screens, connection.Phone(), viewerToken, options.Logs.NewLogger("viewer"))
 	server := api.New(api.Options{
 		Device: connection, Swiplets: swiplets, Logs: options.Logs, Logger: options.Logs.NewLogger("api"),
 		AppVersion: options.Version, AppBuild: appBuild,
 		Shutdown: func() { stopOnce.Do(func() { close(stop) }) },
+		Viewer:   liveView,
 	})
 	advertisement, err := advertise(ctx, stored.Port)
 	if err != nil {
@@ -140,6 +152,9 @@ func Run(ctx context.Context, options Options) error {
 	fmt.Fprintln(options.Output, "Device:", paired.Name, "("+paired.UDID+")")
 	fmt.Fprintln(options.Output, "Swipt API:", url())
 	fmt.Fprintln(options.Output, "MCP:", url()+api.MCPPath)
+	if liveView != nil {
+		fmt.Fprintln(options.Output, "Viewer:", url()+"/viewer?token="+viewerToken)
+	}
 	select {
 	case <-ctx.Done():
 	case <-stop:

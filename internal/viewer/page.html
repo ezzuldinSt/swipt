@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Swipt viewer</title>
+<style>
+  :root { color-scheme: dark; --bar: 44px; }
+  html, body { margin: 0; height: 100%; background: #111; color: #ddd; font: 13px system-ui, sans-serif; }
+  body { display: flex; flex-direction: column; }
+  #bar { height: var(--bar); display: flex; align-items: center; gap: 6px; padding: 0 10px; background: #1b1b1b; border-bottom: 1px solid #2a2a2a; flex: none; }
+  button { background: #2b2b2b; color: #eee; border: 1px solid #3a3a3a; border-radius: 6px; padding: 5px 10px; font: inherit; cursor: pointer; }
+  button:hover { background: #353535; }
+  button:active { background: #444; }
+  #status { margin-left: auto; color: #8a8a8a; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #status.error { color: #e88; }
+  #stage { flex: 1; display: flex; align-items: center; justify-content: center; min-height: 0; padding: 10px; }
+  #screen { max-width: 100%; max-height: 100%; border-radius: 18px; box-shadow: 0 0 0 1px #333; touch-action: none; user-select: none; -webkit-user-drag: none; cursor: crosshair; background: #000; }
+</style>
+</head>
+<body>
+<div id="bar">
+  <button data-button="home" title="Home">Home</button>
+  <button data-button="appSwitcher" title="App switcher">Apps</button>
+  <button data-button="power" title="Side button">Lock</button>
+  <button data-button="volumeDown" title="Volume down">Vol −</button>
+  <button data-button="volumeUp" title="Volume up">Vol +</button>
+  <span id="status">Connecting…</span>
+</div>
+<div id="stage"><img id="screen" alt="The device's screen" draggable="false"></div>
+<script>
+(() => {
+  const token = {{.Token}};
+  // The page is served at the viewer's path with or without a trailing slash, so its requests
+  // name their path in full.
+  const base = {{.Base}};
+  const query = "token=" + encodeURIComponent(token);
+  const image = document.getElementById("screen");
+  const status = document.getElementById("status");
+  let size = null;
+
+  const say = (text, error) => {
+    status.textContent = text;
+    status.classList.toggle("error", Boolean(error));
+  };
+
+  const loadSize = async () => {
+    try {
+      const response = await fetch(base + "screen?" + query, { cache: "no-store" });
+      if (!response.ok) throw new Error(await response.text());
+      size = await response.json();
+    } catch (error) {
+      say("Screen size unavailable: " + error.message, true);
+      setTimeout(loadSize, 2000);
+    }
+  };
+
+  const connect = () => {
+    image.src = base + "stream?" + query + "&fps=20&scale=1.5&t=" + Date.now();
+  };
+  image.addEventListener("load", () => say("Live"));
+  image.addEventListener("error", () => {
+    say("Reconnecting…", true);
+    setTimeout(connect, 1000);
+  });
+
+  const send = async (body) => {
+    try {
+      const response = await fetch(base + "input?" + query, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const answer = await response.json().catch(() => ({}));
+      if (!response.ok) say(answer.error || response.statusText, true);
+      else say("Live");
+    } catch (error) {
+      say(error.message, true);
+    }
+  };
+
+  // Map a pointer position to the device's points.
+  const point = (event) => {
+    const rect = image.getBoundingClientRect();
+    const x = (event.clientX - rect.left) / rect.width * size.width;
+    const y = (event.clientY - rect.top) / rect.height * size.height;
+    return [Math.min(Math.max(x, 0), size.width), Math.min(Math.max(y, 0), size.height)];
+  };
+
+  let samples = null;
+  let lastMove = 0;
+  image.addEventListener("pointerdown", (event) => {
+    if (!size || event.button !== 0) return;
+    event.preventDefault();
+    image.setPointerCapture(event.pointerId);
+    samples = [[...point(event), event.timeStamp]];
+    lastMove = event.timeStamp;
+  });
+  image.addEventListener("pointermove", (event) => {
+    if (!samples || event.timeStamp - lastMove < 8) return;
+    samples.push([...point(event), event.timeStamp]);
+    lastMove = event.timeStamp;
+  });
+  const finish = (event) => {
+    if (!samples) return;
+    samples.push([...point(event), event.timeStamp]);
+    const gesture = samples;
+    samples = null;
+    send({ kind: "touch", samples: gesture });
+  };
+  image.addEventListener("pointerup", finish);
+  image.addEventListener("pointercancel", () => { samples = null; });
+
+  for (const button of document.querySelectorAll("[data-button]")) {
+    button.addEventListener("click", () => send({ kind: "button", button: button.dataset.button }));
+  }
+
+  loadSize();
+  connect();
+})();
+</script>
+</body>
+</html>
