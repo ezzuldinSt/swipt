@@ -70,6 +70,9 @@
   // socket (socket) and in the decoder (decode).
   const frames = [];
   window.viewerStats = frames;
+  // How long each press took from its message to the event going to the device, in milliseconds.
+  const presses = [];
+  window.viewerPresses = presses;
   let errorUntil = 0;
 
   const say = (text, error) => {
@@ -141,7 +144,7 @@
     const sequence = view.getUint32(4);
     pending.set(sequence, {
       turns: view.getUint8(2), arrival: view.getFloat64(8), complete: view.getFloat64(16),
-      sent: view.getFloat64(24), received: now(), captured: view.getUint32(32),
+      sent: view.getFloat64(24), received: now(), captured: view.getUint32(32), changed: (flags & 4) !== 0,
     });
     decoder.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: sequence, data: new Uint8Array(buffer, start) }));
   };
@@ -178,7 +181,7 @@
       frames.push({
         at: drawn, latency: drawn + offset - info.complete, arrival: drawn + offset - info.arrival,
         server: info.sent - info.complete, socket: info.received + offset - info.sent, decode: drawn - info.received,
-        captured: info.captured,
+        captured: info.captured, changed: info.changed,
       });
       if (frames.length > 600) frames.splice(0, frames.length - 600);
     }
@@ -230,6 +233,10 @@
       }
       case "screen":
         screen = message;
+        break;
+      case "pressed":
+        presses.push(message.ms);
+        if (presses.length > 100) presses.splice(0, presses.length - 100);
         break;
       case "tiled":
         useJPEG("The stream is tiled; showing JPEG frames");
@@ -328,7 +335,8 @@
       return;
     }
     const latency = median(recent.map((frame) => frame.latency));
-    say("Live · " + recent.length + " fps · " + latency.toFixed(1) + " ms");
+    const press = presses.length ? " · press " + presses[presses.length - 1].toFixed(0) + " ms" : "";
+    say("Live · " + recent.length + " fps · " + latency.toFixed(1) + " ms" + press);
     status.title = "Median over the last second: " + latency.toFixed(1) + " ms from a frame complete on the server to drawn here, " +
       median(recent.map((frame) => frame.arrival)).toFixed(1) + " ms from its first packet; decoding " +
       median(recent.map((frame) => frame.decode)).toFixed(1) + " ms.";

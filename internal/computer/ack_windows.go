@@ -18,18 +18,23 @@ const sioTCPSetAckFrequency = windows.IOC_IN | windows.IOC_VENDOR | 23
 // ms either way, as did getdisplayinfo 13-19 ms instead of 21-112 ms
 // (iPhone18,2, iOS 27.0.1 24A446, connected straight through a Wi-Fi access
 // point).
-func acknowledgeEach(conn net.Conn) {
+func acknowledgeEach(conn net.Conn) error {
 	tcp, ok := conn.(*net.TCPConn)
 	if !ok {
-		return
+		return nil
 	}
 	raw, err := tcp.SyscallConn()
 	if err != nil {
-		return
+		return err
 	}
-	_ = raw.Control(func(fd uintptr) {
+	var ioctlErr error
+	err = raw.Control(func(fd uintptr) {
 		frequency := uint32(1)
 		var returned uint32
-		_ = windows.WSAIoctl(windows.Handle(fd), sioTCPSetAckFrequency, (*byte)(unsafe.Pointer(&frequency)), 4, nil, 0, &returned, nil, 0)
+		ioctlErr = windows.WSAIoctl(windows.Handle(fd), sioTCPSetAckFrequency, (*byte)(unsafe.Pointer(&frequency)), 4, nil, 0, &returned, nil, 0)
 	})
+	if err != nil {
+		return err
+	}
+	return ioctlErr
 }

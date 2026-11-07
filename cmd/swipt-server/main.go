@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime/debug"
+	"strings"
 	"syscall"
 	"time"
 
@@ -63,7 +64,7 @@ func main() {
 
 func run(command *cobra.Command, _ []string) error {
 	tuneMemory()
-	options.Logs = log.NewFactory(log.Options{Level: log.LevelInfo, PlatformWriter: writer{}})
+	options.Logs = log.NewFactory(log.Options{Level: logLevel(), PlatformWriter: writer{}})
 	options.Version = version()
 	options.Output = command.OutOrStdout()
 	ctx, stop := signal.NotifyContext(command.Context(), syscall.SIGINT, syscall.SIGTERM)
@@ -116,6 +117,14 @@ func version() string {
 }
 
 type writer struct{}
+
+// logLevel is info, or debug when SWIPT_LOG_LEVEL says so.
+func logLevel() log.Level {
+	if strings.EqualFold(os.Getenv("SWIPT_LOG_LEVEL"), "debug") {
+		return log.LevelDebug
+	}
+	return log.LevelInfo
+}
 
 func (writer) WriteMessage(level log.Level, message string) {
 	fmt.Fprintln(os.Stderr, time.Now().Format("15:04:05.000"), levelName(level), message)

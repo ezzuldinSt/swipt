@@ -23,7 +23,8 @@ import (
 // as an Annex B byte stream.
 //
 //	0      kind, 1
-//	1      flags: 1 keyframe, 2 a configuration follows the header
+//	1      flags: 1 keyframe, 2 a configuration follows the header, 4 the unit may change the
+//	       picture (a unit that codes nothing repeats the picture before it)
 //	2      quarter turns clockwise that make the picture upright
 //	4..8   sequence number
 //	8..16  arrival of the unit's first packet, in milliseconds since the epoch on the precise clock
@@ -39,6 +40,7 @@ const (
 	sampleKind      = 1
 	flagKey         = 1
 	flagConfig      = 2
+	flagChanged     = 4
 	outgoing        = 64
 	socketReadLimit = 4096
 	// keyFrameGap is the least time between the keyframes a page asks the device for.
@@ -195,6 +197,9 @@ func (s *socket) unit(unit *feed.AccessUnit) {
 	if sample.Key {
 		data[1] |= flagKey
 	}
+	if unit.Info.Changed() {
+		data[1] |= flagChanged
+	}
 	data[2] = byte(sample.Turns)
 	s.sequence++
 	binary.BigEndian.PutUint32(data[4:], s.sequence)
@@ -258,7 +263,7 @@ func (s *socket) read(ctx context.Context) {
 				finger.Lift(last)
 			}
 			finger, last = s.viewer.options.Input.Press(ctx, at), at
-			go s.watch(ctx, finger)
+			go s.watch(ctx, finger, time.Now())
 		case "move":
 			if finger != nil {
 				finger.Move(at)
@@ -284,8 +289,17 @@ func (s *socket) read(ctx context.Context) {
 	}
 }
 
-// watch tells the page when a touch failed, such as on a locked phone.
-func (s *socket) watch(ctx context.Context, finger Finger) {
+// watch tells the page when its press reached the device, as the time from its message to the
+// event going out, and when a touch failed, such as on a locked phone.
+func (s *socket) watch(ctx context.Context, finger Finger, asked time.Time) {
+	select {
+	case <-finger.Pressed():
+		if sent := finger.PressedAt(); !sent.IsZero() {
+			s.send(ctx, map[string]any{"t": "pressed", "ms": float64(sent.Sub(asked)) / float64(time.Millisecond)})
+		}
+	case <-ctx.Done():
+		return
+	}
 	select {
 	case <-finger.Done():
 	case <-ctx.Done():

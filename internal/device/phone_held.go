@@ -42,18 +42,32 @@ type HeldTouch struct {
 	lifted chan Point
 	done   chan struct{}
 	err    error
+	// pressed is closed once the finger's first event went to the device, at pressedAt.
+	pressed   chan struct{}
+	pressedAt time.Time
+}
+
+// Pressed is closed once the finger's first event went to the device, or the touch failed
+// before it; PressedAt then tells when.
+func (t *HeldTouch) Pressed() <-chan struct{} {
+	return t.pressed
+}
+
+func (t *HeldTouch) PressedAt() time.Time {
+	return t.pressedAt
 }
 
 // Press puts a finger down at a point in the screen's points and answers at once; the events
 // go to the device in the background, in order. The finger lifts at Lift, when ctx ends, or
 // after a minute; Done closes then, and Err tells how it went.
 func (p *Phone) Press(ctx context.Context, at Point) *HeldTouch {
-	t := &HeldTouch{moves: make(chan Point, 1), lifted: make(chan Point, 1), done: make(chan struct{})}
+	t := &HeldTouch{moves: make(chan Point, 1), lifted: make(chan Point, 1), done: make(chan struct{}), pressed: make(chan struct{})}
 	stop := ctx.Done()
 	// The finger must lift even when ctx ends, so the events go out under a context of their own.
 	work, cancel := context.WithTimeout(context.WithoutCancel(ctx), heldTouchLimit+10*time.Second)
 	go func() {
 		defer close(t.done)
+		defer t.markPressed()
 		defer cancel()
 		t.err = p.act(work, action{name: "press " + pointText(at), unlocked: true, touches: true, input: func(ctx context.Context, c *conn, geometry phoneGeometry) error {
 			if err := geometry.check(at); err != nil {
@@ -65,6 +79,14 @@ func (p *Phone) Press(ctx context.Context, at Point) *HeldTouch {
 		}})
 	}()
 	return t
+}
+
+func (t *HeldTouch) markPressed() {
+	select {
+	case <-t.pressed:
+	default:
+		close(t.pressed)
+	}
 }
 
 // Move moves the finger; a point not yet sent is replaced by the newer one.
@@ -109,6 +131,8 @@ func (t *HeldTouch) hold(ctx context.Context, stop <-chan struct{}, geometry pho
 		return err
 	}
 	sent, last := time.Now(), at
+	t.pressedAt = sent
+	t.markPressed()
 	limit := time.NewTimer(heldTouchLimit)
 	defer limit.Stop()
 	gap := time.NewTimer(time.Hour)

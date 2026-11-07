@@ -359,7 +359,9 @@ func (s *Connection) startFeedStream(ctx context.Context) (*deviceStream, error)
 		}
 		s.logger.Warn(E.Cause(err, "observe screen-viewing notifications"))
 	}
-	video, err := a.display.StartVideo(ctx, display.StreamOptions{SessionID: uuid.New(), Mode: display.ModeRemoteDesktop, TilesPerFrame: s.screenTiles()})
+	video, err := a.display.StartVideo(ctx, display.StreamOptions{
+		SessionID: uuid.New(), Mode: s.screenMode(), TilesPerFrame: s.screenTiles(), MaximumBitrate: uint64(max(s.options.ScreenBitrate, 0)),
+	})
 	if err != nil {
 		m.access.Lock()
 		m.failures++
@@ -377,6 +379,16 @@ func (s *Connection) startFeedStream(ctx context.Context) (*deviceStream, error)
 	m.access.Unlock()
 	_ = video.RequestKeyFrame()
 	return stream, nil
+}
+
+// screenMode is the display stream mode the screen feed's own stream asks for: the CoreDevice,
+// remote desktop or nearby mode when Options.ScreenMode says so, else the remote desktop one.
+func (s *Connection) screenMode() display.Mode {
+	switch mode := display.Mode(s.options.ScreenMode); mode {
+	case display.ModeCoreDevice, display.ModeRemoteDesktop, display.ModeNearby:
+		return mode
+	}
+	return display.ModeRemoteDesktop
 }
 
 // screenTiles is how many bands the screen feed's own stream asks for: 2 or 4 when

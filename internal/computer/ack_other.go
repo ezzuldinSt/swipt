@@ -4,4 +4,4 @@ package computer
 
 import "net"
 
-func acknowledgeEach(net.Conn) {}
+func acknowledgeEach(net.Conn) error { return nil }

@@ -8,6 +8,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing/common"
@@ -73,7 +74,11 @@ type router struct {
 	failedAt time.Time
 }
 
+// dialLogger is where dialDirect reports a connection it could not tune.
+var dialLogger atomic.Pointer[log.ContextLogger]
+
 func newRouter(udid, name string, relay bool, known *knownDevices, logger log.ContextLogger) *router {
+	dialLogger.Store(&logger)
 	r := &router{
 		udid:       udid,
 		name:       name,
@@ -99,7 +104,11 @@ func dialDirect(ctx context.Context, address netip.AddrPort) (net.Conn, error) {
 	dialer := net.Dialer{Timeout: directDialTimeout, KeepAliveConfig: directKeepAlive}
 	conn, err := dialer.DialContext(ctx, "tcp", address.String())
 	if err == nil {
-		acknowledgeEach(conn)
+		if ackErr := acknowledgeEach(conn); ackErr != nil {
+			if logger := dialLogger.Load(); logger != nil {
+				(*logger).Warn("the connection to ", address, " keeps delaying acknowledgements: ", ackErr)
+			}
+		}
 	}
 	return conn, err
 }

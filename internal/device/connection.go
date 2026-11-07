@@ -97,10 +97,22 @@ type Options struct {
 	// encode each frame in, each its own RTP stream (display.StreamOptions.TilesPerFrame); 0
 	// takes ScreenTilesVariable, and one band is the default.
 	ScreenTiles int
+	// ScreenMode is the display stream mode the screen feed asks for (display.Mode); 0 takes
+	// ScreenModeVariable, and the remote desktop mode is the default. ScreenBitrate caps the
+	// stream's bitrate in bits a second; 0 takes ScreenBitrateVariable, and 0 there leaves
+	// the device's own limit.
+	ScreenMode    int
+	ScreenBitrate int
 }
 
-// ScreenTilesVariable, set to 2 or 4, makes the screen feed ask for that many bands a frame.
-const ScreenTilesVariable = "SWIPT_SCREEN_TILES"
+const (
+	// ScreenTilesVariable, set to 2 or 4, makes the screen feed ask for that many bands a frame.
+	ScreenTilesVariable = "SWIPT_SCREEN_TILES"
+	// ScreenModeVariable, set to 5, 7 or 9, picks the display stream mode.
+	ScreenModeVariable = "SWIPT_SCREEN_MODE"
+	// ScreenBitrateVariable, in bits a second, caps the stream's bitrate.
+	ScreenBitrateVariable = "SWIPT_SCREEN_BITRATE"
+)
 
 type Settings struct {
 	AutoUnlockPasscode     string
@@ -171,6 +183,12 @@ func New(options Options) *Connection {
 	}
 	if options.ScreenTiles == 0 {
 		options.ScreenTiles, _ = strconv.Atoi(os.Getenv(ScreenTilesVariable))
+	}
+	if options.ScreenMode == 0 {
+		options.ScreenMode, _ = strconv.Atoi(os.Getenv(ScreenModeVariable))
+	}
+	if options.ScreenBitrate == 0 {
+		options.ScreenBitrate, _ = strconv.Atoi(os.Getenv(ScreenBitrateVariable))
 	}
 	s := &Connection{
 		options:     options,

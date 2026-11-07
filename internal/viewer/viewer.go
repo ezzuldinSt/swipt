@@ -71,6 +71,10 @@ type Units func(ctx context.Context) (UnitStream, error)
 type Finger interface {
 	Move(at device.Point)
 	Lift(at device.Point)
+	// Pressed is closed once the finger's first event went to the device, or the touch
+	// failed before it; PressedAt then tells when.
+	Pressed() <-chan struct{}
+	PressedAt() time.Time
 	Done() <-chan struct{}
 	Err() error
 }
