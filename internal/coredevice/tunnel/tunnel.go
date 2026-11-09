@@ -113,6 +113,10 @@ const retryDelay = time.Millisecond
 // observer, set only by tests, sees each packet the tunnel carries.
 var observer atomic.Pointer[func(inbound bool, packet []byte)]
 
+// withoutClamp and withoutNudges, set only by tests, open tunnels that leave
+// what this side sends as long as the MTU allows, and that send no nudges.
+var withoutClamp, withoutNudges atomic.Bool
+
 type Tunnel struct {
 	conn          net.Conn
 	reader        *bufio.Reader
@@ -130,6 +134,12 @@ type Tunnel struct {
 	done        chan struct{}
 	closeOnce   sync.Once
 	err         error
+	// writeAccess orders the writes of the Outbound callback and of nudgeLoop.
+	writeAccess sync.Mutex
+	nudges      nudger
+	// clamp is set when the tunnel's MTU allows longer packets than
+	// maxSendPacket.
+	clamp bool
 }
 
 func Open(ctx context.Context, conn net.Conn, mtu int, logger logger.ContextLogger) (*Tunnel, error) {
@@ -160,8 +170,10 @@ func start(conn net.Conn, reader *bufio.Reader, parameters *Parameters, logger l
 		clientAddress: parameters.ClientAddress.As16(),
 		logger:        logger,
 		udpConns:      make(map[uint16]*UDPConn),
+		clamp:         parameters.MTU > maxSendPacket && !withoutClamp.Load(),
 		done:          make(chan struct{}),
 	}
+	t.nudges.wake = make(chan struct{}, 1)
 	t.device = tun.NewMemoryTun(tun.MemoryTunOptions{
 		MTU:       parameters.MTU,
 		BatchSize: batchSize,
@@ -183,6 +195,9 @@ func start(conn net.Conn, reader *bufio.Reader, parameters *Parameters, logger l
 		return nil, E.Cause(err, "start network stack")
 	}
 	go t.readLoop()
+	if !withoutNudges.Load() {
+		go t.nudgeLoop()
+	}
 	return t, nil
 }
 
@@ -205,10 +220,12 @@ func (t *Tunnel) writePackets(packets []*buf.Buffer) {
 	defer buf.ReleaseMulti(packets)
 	data := t.writeBuffer[:0]
 	observe := observer.Load()
+	now := time.Now()
 	for _, packet := range packets {
 		if observe != nil {
 			(*observe)(false, packet.Bytes())
 		}
+		t.nudges.sent(packet.Bytes(), now)
 		if len(data) > 0 && len(data)+packet.Len() > maxWrite {
 			if !t.write(data) {
 				return
@@ -226,7 +243,9 @@ func (t *Tunnel) writePackets(packets []*buf.Buffer) {
 }
 
 func (t *Tunnel) write(data []byte) bool {
+	t.writeAccess.Lock()
 	_, err := t.conn.Write(data)
+	t.writeAccess.Unlock()
 	if err != nil {
 		t.fail(E.Cause(err, "write to tunnel"))
 		return false
@@ -261,12 +280,17 @@ func (t *Tunnel) readLoop() {
 		observe := observer.Load()
 		packets = packets[:0]
 		offset := 0
+		heard := false
 		for _, length := range lengths {
 			packet := data[offset : offset+length]
 			offset += length
 			if observe != nil {
 				(*observe)(true, packet)
 			}
+			if t.nudgeReply(packet) {
+				continue
+			}
+			heard = true
 			if t.deliverDirect(packet, arrived) {
 				continue
 			}
@@ -275,7 +299,14 @@ func (t *Tunnel) readLoop() {
 				t.logger.Debug("dropped a packet of ", length, " bytes, too long for the network stack, ", tooLong, " in total")
 				continue
 			}
+			if t.clamp {
+				clampMSS(packet)
+			}
+			t.nudges.received(packet)
 			packets = append(packets, packet)
+		}
+		if heard {
+			t.nudges.heard.Store(arrived.UnixNano())
 		}
 		err = t.deliver(packets, retry)
 		if err != nil {

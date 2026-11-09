@@ -331,14 +331,14 @@ func (f *File) Read(buffer []byte) (int, error) {
 	return read, nil
 }
 
-// writeChunk is how many bytes a Write sends in one request. Over the direct
-// tunnel to a device on Wi-Fi, a request of 200 KB or more stalled the
-// connection for good (the device stopped acknowledging the inner TCP
-// segments), while requests of up to 160 KB went through; over the tunnel
-// through lockdownd, requests of 256 KB went through at 10 MB/s and one of
-// 768 KB stalled (iPhone18,2, iOS 27.0.1 24A446, com.apple.afc.shim.remote
-// and com.apple.mobile.house_arrest.shim.remote).
-var writeChunk = 128 << 10
+// writeChunk is how many bytes a Write sends in one request. A request of
+// 1 MB took 0.5-0.7 s over a tunnel to a device on Wi-Fi, and 20 MB went at
+// 1.6-2.5 MB/s, where requests of 128 KB went at 1-2 MB/s. Before the tunnel
+// kept its packets to the device short and nudged a device that fell silent,
+// one request of 200 KB or more stalled the connection for good (iPhone18,2,
+// iOS 27.0.1 24A446, com.apple.afc.shim.remote; see maxSendPacket in the
+// tunnel package).
+var writeChunk = 1 << 20
 
 func (f *File) Write(data []byte) (int, error) {
 	for written := 0; written < len(data); {
