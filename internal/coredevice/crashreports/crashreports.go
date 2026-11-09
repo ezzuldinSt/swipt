@@ -311,7 +311,9 @@ func Describe(report Report) string {
 	var text strings.Builder
 	text.WriteString(report.Name)
 	if !report.Date.IsZero() {
-		text.WriteString("  " + report.Date.Format("2006-01-02 15:04:05"))
+		// Reports of one device carry different offsets, so the offset shows
+		// why a later hour can sort below an earlier one.
+		text.WriteString("  " + report.Date.Format("2006-01-02 15:04:05 -0700"))
 	}
 	text.WriteString("  " + report.Process)
 	if report.PID != 0 {
