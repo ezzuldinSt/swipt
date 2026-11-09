@@ -69,6 +69,9 @@ type Options struct {
 	Viewer http.Handler
 	// Developer, when set, runs apps with their output gathered and holds debuggers on them.
 	Developer *devtools.Manager
+	// Console, when set, answers the requests under /console: the developer page for a
+	// browser on this computer, which checks its own token.
+	Console http.Handler
 }
 
 type Server struct {
@@ -134,6 +137,10 @@ func (s *Server) handler(prefix string, credential *Credential) http.Handler {
 		}
 		if s.options.Viewer != nil && (r.URL.Path == "/viewer" || strings.HasPrefix(r.URL.Path, "/viewer/")) {
 			s.options.Viewer.ServeHTTP(w, r)
+			return
+		}
+		if s.options.Console != nil && (r.URL.Path == "/console" || strings.HasPrefix(r.URL.Path, "/console/")) {
+			s.options.Console.ServeHTTP(w, r)
 			return
 		}
 		r = r.WithContext(context.WithValue(r.Context(), credentialKey{}, credential))

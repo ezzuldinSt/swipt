@@ -16,6 +16,7 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/swipt-automation/swipt/internal/api"
 	"github.com/swipt-automation/swipt/internal/automation"
+	"github.com/swipt-automation/swipt/internal/console"
 	"github.com/swipt-automation/swipt/internal/coredevice"
 	"github.com/swipt-automation/swipt/internal/device"
 	"github.com/swipt-automation/swipt/internal/devtools"
@@ -133,8 +134,8 @@ func Run(ctx context.Context, options Options) error {
 
 	stop := make(chan struct{})
 	var stopOnce sync.Once
-	// The viewer's token changes at every start; it keeps pages of other sites, which can reach
-	// 127.0.0.1 too, from watching or touching the device.
+	// The token of the viewer and the console changes at every start; it keeps pages of other
+	// sites, which can reach 127.0.0.1 too, from watching or touching the device.
 	var secret [16]byte
 	if _, err = rand.Read(secret[:]); err != nil {
 		return E.Cause(err, "make the viewer's token")
@@ -148,6 +149,7 @@ func Run(ctx context.Context, options Options) error {
 		AppVersion: options.Version, AppBuild: appBuild,
 		Shutdown: func() { stopOnce.Do(func() { close(stop) }) },
 		Viewer:   liveView, Developer: developer,
+		Console: console.New(console.Options{Developer: developer, Token: viewerToken}),
 	})
 	advertisement, err := advertise(ctx, stored.Port)
 	if err != nil {
@@ -162,6 +164,7 @@ func Run(ctx context.Context, options Options) error {
 	if liveView != nil {
 		fmt.Fprintln(options.Output, "Viewer:", url()+"/viewer?token="+viewerToken)
 	}
+	fmt.Fprintln(options.Output, "Console:", url()+console.Path+"?token="+viewerToken)
 	select {
 	case <-ctx.Done():
 	case <-stop:

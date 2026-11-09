@@ -1,0 +1,342 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Swipt console</title>
+<style>
+  /* The page takes the surface color of the chat it is shown beside, as the viewer does. */
+  :root {
+    color-scheme: light dark;
+    --bg: #f5f5f4; --panel: #ffffff; --fg: #262626; --muted: #7a7a78; --edge: #d9d9d5; --accent: #2f6fd6;
+    --error: #b33a2e; --warn: #8a6100; --state: #1d6b4f; --stop: #7a3fb8; --field: #ffffff; --hover: #ecece9;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #181818; --panel: #1f1f1f; --fg: #e6e6e6; --muted: #8a8a8a; --edge: #353535; --accent: #6ea8fe;
+      --error: #f08a7e; --warn: #e0b354; --state: #6fcfa8; --stop: #c39cf0; --field: #262626; --hover: #2c2c2c;
+    }
+  }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font: 12px system-ui, sans-serif; }
+  body { display: flex; flex-direction: column; }
+  [hidden] { display: none !important; }
+  header { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 10px; border-bottom: 1px solid var(--edge); }
+  header .gap { flex: 1; }
+  .group { display: inline-flex; border: 1px solid var(--edge); border-radius: 8px; overflow: hidden; }
+  button { height: 26px; margin: 0; padding: 0 9px; font: inherit; color: var(--fg); background: var(--panel); border: none; border-left: 1px solid var(--edge); cursor: pointer; }
+  .group button:first-child { border-left: none; }
+  button.single { border: 1px solid var(--edge); border-radius: 8px; }
+  button:hover:not(:disabled) { background: var(--hover); }
+  button:disabled { color: var(--muted); cursor: default; }
+  button.on { color: var(--accent); }
+  button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  input[type=text], select { height: 26px; box-sizing: border-box; padding: 0 8px; font: inherit; color: var(--fg); background: var(--field); border: 1px solid var(--edge); border-radius: 8px; min-width: 0; }
+  label.check { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); }
+  #badge { padding: 2px 8px; border-radius: 999px; border: 1px solid var(--edge); color: var(--muted); white-space: nowrap; }
+  #badge.running { color: var(--state); } #badge.stopped { color: var(--stop); } #badge.ended { color: var(--muted); }
+  main { flex: 1; min-height: 0; display: flex; }
+  #log { flex: 2; min-width: 0; display: flex; flex-direction: column; }
+  #filters { flex: none; display: flex; align-items: center; gap: 6px; padding: 6px 10px; border-bottom: 1px solid var(--edge); }
+  #filter { flex: 1; }
+  #lines { flex: 1; min-height: 0; overflow: auto; padding: 6px 10px; font: 11.5px ui-monospace, "Cascadia Mono", Consolas, Menlo, monospace; line-height: 1.45; }
+  .line { display: flex; gap: 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .line .time { flex: none; color: var(--muted); }
+  .line .source { flex: none; max-width: 30%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+  .line .text { flex: 1; min-width: 0; }
+  .line.log .text { color: color-mix(in srgb, var(--fg) 82%, var(--muted)); }
+  .line.log.error .text, .line.log.fault .text, .line.crash .text { color: var(--error); }
+  .line.log.debug .text, .line.log.info .text { color: var(--muted); }
+  .line.state .text { color: var(--state); }
+  .line.stop .text { color: var(--stop); }
+  #lines.no-output .line.output, #lines.no-log .line.log, #lines.no-state .line.state, #lines.no-stop .line.stop, #lines.no-crash .line.crash, .line.unmatched { display: none; }
+  #empty { color: var(--muted); padding: 24px 10px; }
+  aside { flex: 1; min-width: 240px; max-width: 46%; display: flex; flex-direction: column; border-left: 1px solid var(--edge); overflow: auto; }
+  aside h2 { margin: 0; padding: 8px 10px 4px; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+  pre { margin: 0; padding: 4px 10px 8px; font: 11.5px ui-monospace, "Cascadia Mono", Consolas, Menlo, monospace; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .row { display: flex; gap: 6px; padding: 2px 10px 6px; }
+  .row input { flex: 1; }
+  #breakpoints div { display: flex; align-items: center; gap: 6px; padding: 1px 10px; font: 11.5px ui-monospace, "Cascadia Mono", Consolas, Menlo, monospace; }
+  #breakpoints div span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  #breakpoints button { height: 20px; padding: 0 6px; border: 1px solid var(--edge); border-radius: 6px; }
+  #note { flex: none; padding: 4px 10px; min-height: 16px; border-top: 1px solid var(--edge); color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #note.error { color: var(--error); }
+  @media (max-width: 720px) { main { flex-direction: column; } aside { max-width: none; border-left: none; border-top: 1px solid var(--edge); flex: none; max-height: 45%; } }
+</style>
+</head>
+<body>
+<header>
+  <select id="runs" title="The run shown"><option value="">Newest run</option></select>
+  <span id="badge">no run</span>
+  <span class="group">
+    <button id="continue" title="Let the stopped process run" disabled>Continue</button>
+    <button id="pause" title="Stop the running process" disabled>Pause</button>
+  </span>
+  <span class="group">
+    <button data-step="over" title="To the next line" disabled>Over</button>
+    <button data-step="into" title="Into the call" disabled>Into</button>
+    <button data-step="out" title="Until the function returns" disabled>Out</button>
+  </span>
+  <button id="stop" class="single" title="End the process" disabled>Stop</button>
+  <span class="gap"></span>
+  <input type="text" id="bundle" placeholder="Bundle identifier" spellcheck="false" size="26">
+  <label class="check"><input type="checkbox" id="debug">Debug</label>
+  <span class="group">
+    <button id="start" title="Launch the app and gather its output">Run</button>
+    <button id="attach" title="Attach the debugger to the running app">Attach</button>
+  </span>
+</header>
+<main>
+  <section id="log">
+    <div id="filters">
+      <input type="text" id="filter" placeholder="Filter" spellcheck="false">
+      <span class="group" id="kinds">
+        <button data-kind="output" class="on" title="What the app prints">Output</button>
+        <button data-kind="log" class="on" title="The unified log">Log</button>
+        <button data-kind="state" class="on" title="Launches, exits, the debugger">State</button>
+        <button data-kind="stop" class="on" title="Stops in the debugger">Stops</button>
+        <button data-kind="crash" class="on" title="Crash reports">Crash</button>
+      </span>
+      <button id="follow" class="single on" title="Keep the newest line in view">Follow</button>
+      <button id="clear" class="single" title="Empty the view">Clear</button>
+    </div>
+    <div id="lines"><div id="empty">Nothing was run yet. Run an app here, or with the app_run tool.</div></div>
+  </section>
+  <aside>
+    <h2>Stopped at</h2>
+    <pre id="stack">No debugger.</pre>
+    <h2>Variables</h2>
+    <pre id="variables">—</pre>
+    <h2>Breakpoints</h2>
+    <div id="breakpoints"></div>
+    <div class="row"><input type="text" id="breakpoint" placeholder="File.swift:42, -[Class method:], function, 0x…" spellcheck="false"><button id="break" class="single">Add</button></div>
+    <h2>Evaluate</h2>
+    <div class="row"><input type="text" id="expression" placeholder="[UIApplication sharedApplication]" spellcheck="false"><button id="evaluate" class="single">Run</button></div>
+    <pre id="result"></pre>
+  </aside>
+</main>
+<div id="note"></div>
+<script>
+(() => {
+  const token = {{.Token}};
+  // The page is served at the console's path with or without a trailing slash, so its
+  // requests name their path in full.
+  const base = {{.Base}};
+  const query = "token=" + encodeURIComponent(token);
+  const element = (id) => document.getElementById(id);
+  const lines = element("lines"), runs = element("runs"), badge = element("badge"), note = element("note");
+  const linesMost = 6000;
+  let chosen = "";      // the run picked in the list; empty follows the newest
+  let shown = "";       // the run whose events are in the view
+  let next = 0;         // the sequence number to read on from
+  let status = null;    // the shown run's status
+  let follow = true;
+  let filter = "";
+
+  const say = (text, isError) => {
+    note.textContent = text || "";
+    note.classList.toggle("error", !!isError);
+  };
+
+  const command = async (name, argument, more) => {
+    try {
+      const response = await fetch(base + "command?" + query, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(Object.assign({ run: shown, command: name, argument: argument || "" }, more || {})),
+      });
+      if (!response.ok) throw new Error(await response.text());
+      const answer = await response.json();
+      if (answer.error) { say(answer.error, true); return null; }
+      return answer.text || "";
+    } catch (error) {
+      say(String(error.message || error), true);
+      return null;
+    }
+  };
+
+  const stamp = (time) => {
+    const date = new Date(time);
+    const two = (n) => String(n).padStart(2, "0");
+    return two(date.getHours()) + ":" + two(date.getMinutes()) + ":" + two(date.getSeconds()) + "." + String(date.getMilliseconds()).padStart(3, "0");
+  };
+
+  const matches = (text) => !filter || text.toLowerCase().includes(filter);
+
+  const append = (event) => {
+    const line = document.createElement("div");
+    line.className = "line " + event.kind + (event.level ? " " + event.level : "");
+    const time = document.createElement("span");
+    time.className = "time";
+    time.textContent = stamp(event.time);
+    line.append(time);
+    if (event.source) {
+      const source = document.createElement("span");
+      source.className = "source";
+      source.textContent = event.source;
+      source.title = event.source;
+      line.append(source);
+    }
+    const text = document.createElement("span");
+    text.className = "text";
+    text.textContent = event.text;
+    line.append(text);
+    if (!matches(event.text + " " + (event.source || ""))) line.classList.add("unmatched");
+    lines.append(line);
+  };
+
+  const refreshBreakpoints = async () => {
+    const list = element("breakpoints");
+    if (!status || !status.debugger) { list.replaceChildren(); return; }
+    const text = await command("breakpoints");
+    if (text === null) return;
+    list.replaceChildren();
+    for (const row of text.split("\n")) {
+      if (!row) continue;
+      const [id, spec, hits] = row.split("\t");
+      const item = document.createElement("div");
+      const label = document.createElement("span");
+      label.textContent = id + "  " + spec + (hits ? "  (hit " + hits + ")" : "");
+      const remove = document.createElement("button");
+      remove.textContent = "Remove";
+      remove.onclick = async () => { if (await command("unbreak", id) !== null) refreshBreakpoints(); };
+      item.append(label, remove);
+      list.append(item);
+    }
+  };
+
+  const refreshVariables = async () => {
+    const view = element("variables");
+    if (!status || status.state !== "stopped") { view.textContent = "—"; return; }
+    const text = await command("variables");
+    view.textContent = text === null || text === "" ? "—" : text;
+    if (text === null) say("");
+  };
+
+  const showStatus = (stops) => {
+    const stopped = status && status.state === "stopped", running = status && status.state === "running";
+    const debugged = status && status.debugger;
+    badge.className = status ? status.state : "";
+    badge.textContent = !status ? "no run" : status.bundle + " [" + status.pid + "] " + status.state + (status.outcome ? ", " + status.outcome : "");
+    element("continue").disabled = !stopped;
+    element("pause").disabled = !(running && debugged);
+    for (const button of document.querySelectorAll("[data-step]")) button.disabled = !stopped;
+    element("stop").disabled = !status || status.state === "ended";
+    const stack = element("stack");
+    if (!status || !debugged) stack.textContent = status && status.state === "ended" ? "The process ended" + (status.outcome ? ": " + status.outcome : "") + "." : "No debugger.";
+    else if (running) stack.textContent = "Running.";
+    else if (stops) stack.textContent = stops;
+  };
+
+  const poll = async () => {
+    for (;;) {
+      try {
+        const response = await fetch(base + "state?" + query + "&run=" + encodeURIComponent(chosen) + "&of=" + encodeURIComponent(shown) + "&since=" + next + "&wait=20000");
+        if (!response.ok) throw new Error(await response.text());
+        const answer = await response.json();
+        const listed = [""].concat(answer.runs.map((run) => run.id).reverse());
+        const options = [...runs.options].map((option) => option.value);
+        if (listed.join() !== options.join()) {
+          runs.replaceChildren(...listed.map((id) => {
+            const run = answer.runs.find((each) => each.id === id);
+            const option = document.createElement("option");
+            option.value = id;
+            option.textContent = run ? run.bundle + " [" + run.pid + "]" : "Newest run";
+            return option;
+          }));
+          runs.value = chosen;
+        }
+        if (!answer.run) { await new Promise((resolve) => setTimeout(resolve, 1000)); continue; }
+        const wasStopped = status && status.state === "stopped", hadDebugger = status && status.debugger;
+        if (answer.run.id !== shown) {
+          shown = answer.run.id;
+          lines.replaceChildren();
+          element("result").textContent = "";
+          status = null;
+        }
+        if (answer.dropped) append({ kind: "state", time: new Date().toISOString(), text: answer.dropped + " earlier events were dropped" });
+        let stops = "";
+        for (const event of answer.events) {
+          append(event);
+          if (event.kind === "stop") stops = event.text;
+        }
+        while (lines.childElementCount > linesMost) lines.firstElementChild.remove();
+        next = answer.next;
+        status = answer.run;
+        showStatus(stops);
+        if (follow && answer.events.length) lines.scrollTop = lines.scrollHeight;
+        const stopped = status.state === "stopped";
+        if (stops || stopped !== wasStopped || status.debugger !== hadDebugger) { refreshBreakpoints(); refreshVariables(); }
+        if (stopped && !stops && !wasStopped) command("backtrace").then((text) => { if (text) element("stack").textContent = text; });
+      } catch (error) {
+        say("The console lost the server: " + String(error.message || error), true);
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+      }
+    }
+  };
+
+  const act = (name, argument) => async () => {
+    say("");
+    const text = await command(name, argument);
+    if (text && text !== "running") element("stack").textContent = text;
+  };
+  element("continue").onclick = act("continue");
+  element("pause").onclick = act("pause");
+  for (const button of document.querySelectorAll("[data-step]")) button.onclick = act("step", button.dataset.step);
+  element("stop").onclick = act("stop");
+
+  const begin = (name) => async () => {
+    const bundle = element("bundle").value.trim();
+    say(name === "start" ? "Launching…" : "Attaching…");
+    const text = await command(name, bundle, { debug: element("debug").checked });
+    if (text !== null) { say(text.split("\n").pop()); chosen = ""; runs.value = ""; }
+  };
+  element("start").onclick = begin("start");
+  element("attach").onclick = begin("attach");
+  element("bundle").onkeydown = (event) => { if (event.key === "Enter") element("start").click(); };
+
+  runs.onchange = () => { chosen = runs.value; shown = ""; next = 0; lines.replaceChildren(); };
+
+  const addBreakpoint = async () => {
+    const field = element("breakpoint");
+    if (!field.value.trim()) return;
+    say("");
+    if (await command("breakpoint", field.value.trim()) !== null) { field.value = ""; refreshBreakpoints(); }
+  };
+  element("break").onclick = addBreakpoint;
+  element("breakpoint").onkeydown = (event) => { if (event.key === "Enter") addBreakpoint(); };
+
+  const evaluate = async () => {
+    const expression = element("expression").value.trim();
+    if (!expression) return;
+    say("");
+    const text = await command("evaluate", expression);
+    if (text !== null) element("result").textContent = text;
+  };
+  element("evaluate").onclick = evaluate;
+  element("expression").onkeydown = (event) => { if (event.key === "Enter") evaluate(); };
+
+  for (const button of document.querySelectorAll("[data-kind]")) {
+    button.onclick = () => {
+      const on = button.classList.toggle("on");
+      lines.classList.toggle("no-" + button.dataset.kind, !on);
+    };
+  }
+  element("follow").onclick = () => {
+    follow = element("follow").classList.toggle("on");
+    if (follow) lines.scrollTop = lines.scrollHeight;
+  };
+  element("clear").onclick = () => lines.replaceChildren();
+  element("filter").oninput = () => {
+    filter = element("filter").value.trim().toLowerCase();
+    for (const line of lines.children) line.classList.toggle("unmatched", !matches(line.textContent));
+  };
+  // Scrolling up to read holds the view; scrolling back to the end follows again.
+  lines.onscroll = () => {
+    const atEnd = lines.scrollHeight - lines.scrollTop - lines.clientHeight < 24;
+    if (atEnd !== follow) { follow = atEnd; element("follow").classList.toggle("on", follow); }
+  };
+
+  poll();
+})();
+</script>
+</body>
+</html>
