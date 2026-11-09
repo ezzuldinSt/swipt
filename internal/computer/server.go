@@ -70,6 +70,9 @@ func Run(ctx context.Context, options Options) error {
 	known := newKnownDevices(directory)
 	relay := relayForced(options.Relay, os.Getenv(RelayVariable))
 	deviceLogger := options.Logs.NewLogger("device")
+	if err = awaitUsbmuxd(ctx, deviceLogger); err != nil {
+		return err
+	}
 	paired, err := chooseReachable(ctx, options.Device, known, relay, deviceLogger)
 	if err != nil {
 		return err

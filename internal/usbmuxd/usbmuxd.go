@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
 	"strconv"
+	"time"
 
 	E "github.com/sagernet/sing/common/exceptions"
 
@@ -88,10 +90,85 @@ type header struct {
 	Tag     uint32
 }
 
+// ErrUnreachable is a failure to connect to usbmuxd itself, as while the
+// service that provides it has not started.
+var ErrUnreachable = E.New("usbmuxd is not reachable")
+
+type unreachableError struct {
+	cause error
+}
+
+func (e *unreachableError) Error() string {
+	return "usbmuxd: connect: " + e.cause.Error()
+}
+
+func (e *unreachableError) Unwrap() error {
+	return e.cause
+}
+
+func (e *unreachableError) Is(target error) bool {
+	return target == ErrUnreachable
+}
+
+// dialService is dial, replaced in tests.
+var dialService = dial
+
+// connect dials usbmuxd. A failure the caller did not cause by cancelling is
+// ErrUnreachable.
+func connect(ctx context.Context) (net.Conn, error) {
+	conn, err := dialService(ctx)
+	if err == nil {
+		return conn, nil
+	}
+	if ctx.Err() != nil {
+		return nil, E.Cause(err, "usbmuxd: connect")
+	}
+	return nil, &unreachableError{cause: err}
+}
+
+// retryInterval is the pause between Await's attempts to connect.
+const retryInterval = time.Second
+
+// Await returns once usbmuxd accepts a connection, with the time that took
+// when the first attempt failed. While usbmuxd is unreachable it keeps trying
+// for startPatience, after calling waiting with the first failure, and then
+// returns the last failure, which is ErrUnreachable.
+func Await(ctx context.Context, waiting func(cause error)) (time.Duration, error) {
+	return await(ctx, startPatience, retryInterval, waiting)
+}
+
+func await(ctx context.Context, patience time.Duration, interval time.Duration, waiting func(cause error)) (time.Duration, error) {
+	started := time.Now()
+	for attempt := 0; ; attempt++ {
+		conn, err := connect(ctx)
+		if err == nil {
+			_ = conn.Close()
+			if attempt == 0 {
+				return 0, nil
+			}
+			return time.Since(started), nil
+		}
+		if !errors.Is(err, ErrUnreachable) || patience <= 0 {
+			return time.Since(started), err
+		}
+		if time.Since(started) >= patience {
+			return time.Since(started), E.Cause(err, "usbmuxd did not answer for ", patience)
+		}
+		if attempt == 0 && waiting != nil {
+			waiting(err)
+		}
+		select {
+		case <-ctx.Done():
+			return time.Since(started), ctx.Err()
+		case <-time.After(interval):
+		}
+	}
+}
+
 func open(ctx context.Context, message map[string]any) (net.Conn, map[string]any, error) {
-	conn, err := dial(ctx)
+	conn, err := connect(ctx)
 	if err != nil {
-		return nil, nil, E.Cause(err, "usbmuxd: connect")
+		return nil, nil, err
 	}
 	reply, err := request(ctx, conn, message)
 	if err != nil {

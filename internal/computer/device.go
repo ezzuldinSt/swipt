@@ -5,6 +5,7 @@ import (
 	"net"
 	"slices"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/sagernet/sing/common"
@@ -12,6 +13,7 @@ import (
 	"github.com/swipt-automation/swipt/internal/coredevice"
 	"github.com/swipt-automation/swipt/internal/coredevice/lockdown"
 	"github.com/swipt-automation/swipt/internal/device"
+	"github.com/swipt-automation/swipt/internal/log"
 	"github.com/swipt-automation/swipt/internal/rfb"
 	"github.com/swipt-automation/swipt/internal/usbmuxd"
 )
@@ -19,6 +21,25 @@ import (
 const connectionUSB = "USB"
 
 var ErrDeviceNotListed = E.New("device not listed by usbmuxd")
+
+// ErrUsbmuxdUnreachable is a failure to connect to usbmuxd itself.
+var ErrUsbmuxdUnreachable = usbmuxd.ErrUnreachable
+
+// awaitUsbmuxd waits for usbmuxd where it can start after the server does:
+// on Windows the service that provides it comes up with the user's session,
+// later than a server started at logon.
+func awaitUsbmuxd(ctx context.Context, logger log.ContextLogger) error {
+	waited, err := usbmuxd.Await(ctx, func(cause error) {
+		logger.Info("waiting for usbmuxd, which does not answer yet: ", cause)
+	})
+	if err != nil {
+		return err
+	}
+	if waited > 0 {
+		logger.Info("usbmuxd answered after ", waited.Round(time.Second))
+	}
+	return nil
+}
 
 type pairedDevice struct {
 	UDID string

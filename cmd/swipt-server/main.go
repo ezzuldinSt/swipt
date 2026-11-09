@@ -17,7 +17,9 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const exitDeviceNotListed = 3
+// exitTryLater tells whatever keeps the server running that the device, or
+// usbmuxd itself, is not there yet, and that a later start can succeed.
+const exitTryLater = 3
 
 var (
 	options     computer.Options
@@ -55,8 +57,8 @@ func main() {
 		if errors.Is(err, context.Canceled) {
 			os.Exit(130)
 		}
-		if errors.Is(err, computer.ErrDeviceNotListed) {
-			os.Exit(exitDeviceNotListed)
+		if errors.Is(err, computer.ErrDeviceNotListed) || errors.Is(err, computer.ErrUsbmuxdUnreachable) {
+			os.Exit(exitTryLater)
 		}
 		os.Exit(1)
 	}
