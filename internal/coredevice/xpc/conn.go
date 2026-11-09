@@ -86,6 +86,9 @@ type Conn struct {
 	unacked           int64
 	settingsReceived  bool
 	err               error
+	// offers are the streams the service opened to send files on, by the identifier of the
+	// transfer each announced.
+	offers map[uint64]uint32
 }
 
 type stream struct {
@@ -93,6 +96,13 @@ type stream struct {
 	unacked    int64
 	pending    []byte
 	reset      bool
+	// receiving marks a stream ReceiveFile reads a file from: incoming holds the bytes that
+	// arrived and were not taken yet, held how many bytes of the window they stand for, and
+	// ended that the service closed the stream.
+	receiving bool
+	incoming  []byte
+	held      int64
+	ended     bool
 }
 
 func NewConn(ctx context.Context, conn net.Conn, logger logger.ContextLogger) (*Conn, error) {
@@ -314,6 +324,26 @@ func (c *Conn) handleData(flags byte, id uint32, payload []byte) error {
 	}
 	c.access.Lock()
 	defer c.access.Unlock()
+	if receiver := c.streams[id]; receiver != nil && receiver.receiving {
+		// A file's bytes are acknowledged as ReceiveFile takes them.
+		receiver.incoming = append(receiver.incoming, data...)
+		receiver.held += length
+		if flags&flagEndStream != 0 {
+			receiver.ended = true
+		}
+		c.changed.Broadcast()
+		return nil
+	}
+	if c.streams[id] == nil && id%2 == 0 && len(data) >= wrapperLength &&
+		binary.LittleEndian.Uint32(data) == wrapperMagic && binary.LittleEndian.Uint32(data[4:])&FlagFileTransferRequest != 0 {
+		// The service opens a stream of its own for a file it offers, with a wrapper that
+		// carries the transfer's identifier as SendFile's does.
+		if c.offers == nil {
+			c.offers = make(map[uint64]uint32)
+		}
+		c.offers[binary.LittleEndian.Uint64(data[16:])] = id
+		c.changed.Broadcast()
+	}
 	var connectionIncrement, streamIncrement int64
 	c.unacked += length
 	if c.unacked >= receiveWindow/2 {
