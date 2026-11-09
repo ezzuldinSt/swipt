@@ -16,6 +16,8 @@ import (
 // and the functions with their parameters and variables.
 type Debug struct {
 	data *dwarf.Data
+	// vars is what reading a function's variables needs beyond data.
+	vars variableData
 
 	once      sync.Once
 	lines     []lineRow
@@ -85,7 +87,7 @@ func OpenDebug(binary *Binary) (*Debug, error) {
 			return nil, E.Cause(err, "read the debug section ", name)
 		}
 	}
-	return &Debug{data: data}, nil
+	return &Debug{data: data, vars: variableData{info: core["info"], loc: extra[".debug_loc"], loclists: extra[".debug_loclists"], addr: extra[".debug_addr"]}}, nil
 }
 
 // build walks the compilation units once: their line tables and their functions.
