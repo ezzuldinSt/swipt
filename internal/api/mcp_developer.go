@@ -87,6 +87,12 @@ type debugBacktraceInput struct {
 	AllThreads bool   `json:"allThreads,omitempty" jsonschema:"Name where every other thread is too"`
 }
 
+type debugVariablesInput struct {
+	Run    string `json:"run,omitempty" jsonschema:"The run's identifier; the newest run when left out"`
+	Thread int    `json:"thread,omitempty" jsonschema:"The thread's number as a stop lists it; the stopped thread when left out"`
+	Frame  int    `json:"frame,omitempty" jsonschema:"The frame's number in the stack; 0, the innermost, when left out"`
+}
+
 type debugEvaluateInput struct {
 	Run        string `json:"run,omitempty" jsonschema:"The run's identifier; the newest run when left out"`
 	Expression string `json:"expression" jsonschema:"An object's address, or one Objective-C message whose receiver is a class, an address or another message: [UIApplication sharedApplication], [[UIApplication sharedApplication] keyWindow], [0x10489f200 title], [[NSUserDefaults standardUserDefaults] objectForKey:@\"token\"]. Its result is described as po does"`
@@ -108,7 +114,8 @@ type debugLLDBInput struct {
 }
 
 type symbolsInput struct {
-	Add string `json:"add,omitempty" jsonschema:"A path on this computer to register: a dSYM bundle, a Mach-O binary, an app bundle, an .ipa, or a build folder holding any of them. Left out, the known builds are listed"`
+	Add         string `json:"add,omitempty" jsonschema:"A path on this computer to register: a dSYM bundle, a Mach-O binary, an app bundle, an .ipa, or a build folder holding any of them. Left out, the known builds are listed"`
+	FetchSystem bool   `json:"fetchSystem,omitempty" jsonschema:"Copy the file that names the system libraries' local symbols from the device, about a gigabyte. Only for when the debugger leaves frames of system libraries unnamed: it reads those names from the device as it needs them"`
 }
 
 func (s *Server) developer() (*devtools.Manager, error) {
@@ -184,6 +191,12 @@ func (s *Server) addDeveloperTools(server *mcp.Server) {
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 	}, s.debugMemory)
 	mcp.AddTool(server, &mcp.Tool{
+		Name:        "debug_variables",
+		Title:       "Show a frame's variables",
+		Description: "Show the parameters and local variables in scope at a frame of the stopped thread's stack, each with its type and value, read from the build's debug information: the build's dSYM must be among the symbols (symbols tool). A stop in such a frame shows the innermost frame's by itself. Objects show their address: debug_evaluate describes one",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}, s.debugVariables)
+	mcp.AddTool(server, &mcp.Tool{
 		Name:        "debug_registers",
 		Title:       "Read the stopped thread's registers",
 		Description: "Read the general registers of the stopped thread",
@@ -202,7 +215,7 @@ func (s *Server) addDeveloperTools(server *mcp.Server) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "symbols",
 		Title:       "Register or list builds' symbols",
-		Description: "Register the symbols of builds on this computer, by their UUID, so crash reports and the debugger name their frames with function, file and line and breakpoints can be set on source lines; or list the builds known. An .ipa installed with install_app is registered by itself",
+		Description: "Register the symbols of builds on this computer, by their UUID, so crash reports and the debugger name their frames with function, file and line and breakpoints can be set on source lines; or list the builds known. An .ipa installed with install_app is registered by itself. The system's libraries need nothing registered: the debugger reads their names from the device",
 	}, s.symbols)
 }
 
@@ -433,12 +446,19 @@ func (s *Server) debugBreakpoint(ctx context.Context, req *mcp.CallToolRequest, 
 	})
 }
 
-// stopAnswer writes a stop, or that the process still runs.
-func stopAnswer(run *devtools.Run, snapshot *debugger.Snapshot) *mcp.CallToolResult {
+// stopAnswer writes a stop, or that the process still runs. A stop at a source line shows
+// the variables in scope there too.
+func stopAnswer(ctx context.Context, run *devtools.Run, snapshot *debugger.Snapshot) *mcp.CallToolResult {
 	if snapshot == nil {
 		return textResult(run.Status().Text() + "\nthe process is running; debug_continue waits for its next stop, debug_pause stops it")
 	}
-	return textResult(strings.TrimRight(snapshot.Text(), "\n"))
+	text := strings.TrimRight(snapshot.Text(), "\n")
+	if snapshot.State == "stopped" && len(snapshot.Frames) > 0 && snapshot.Frames[0].Line != 0 {
+		if variables, err := run.Variables(ctx, 0, 0); err == nil {
+			text += "\nvariables:\n  " + strings.ReplaceAll(variables.Text(), "\n", "\n  ")
+		}
+	}
+	return textResult(text)
 }
 
 func (s *Server) debugContinue(ctx context.Context, req *mcp.CallToolRequest, input debugContinueInput) (*mcp.CallToolResult, any, error) {
@@ -457,7 +477,7 @@ func (s *Server) debugContinue(ctx context.Context, req *mcp.CallToolRequest, in
 		if err != nil {
 			return nil, nil, err
 		}
-		return stopAnswer(run, snapshot), nil, nil
+		return stopAnswer(ctx, run, snapshot), nil, nil
 	})
 }
 
@@ -471,7 +491,7 @@ func (s *Server) debugPause(ctx context.Context, req *mcp.CallToolRequest, input
 		if err != nil {
 			return nil, nil, err
 		}
-		return stopAnswer(run, snapshot), nil, nil
+		return stopAnswer(ctx, run, snapshot), nil, nil
 	})
 }
 
@@ -485,7 +505,7 @@ func (s *Server) debugStep(ctx context.Context, req *mcp.CallToolRequest, input 
 		if err != nil {
 			return nil, nil, err
 		}
-		return stopAnswer(run, snapshot), nil, nil
+		return stopAnswer(ctx, run, snapshot), nil, nil
 	})
 }
 
@@ -506,7 +526,24 @@ func (s *Server) debugBacktrace(ctx context.Context, req *mcp.CallToolRequest, i
 		if err != nil {
 			return nil, nil, err
 		}
-		return stopAnswer(run, snapshot), nil, nil
+		return stopAnswer(ctx, run, snapshot), nil, nil
+	})
+}
+
+func (s *Server) debugVariables(ctx context.Context, req *mcp.CallToolRequest, input debugVariablesInput) (*mcp.CallToolResult, any, error) {
+	run, err := s.run(input.Run)
+	if err != nil {
+		return nil, nil, err
+	}
+	if input.Thread < 0 || input.Frame < 0 {
+		return nil, nil, E.New("thread and frame must not be negative")
+	}
+	return mcp.StartTaskFor(ctx, req, func(ctx context.Context, _ *mcp.ServerTask) (*mcp.CallToolResult, any, error) {
+		variables, err := run.Variables(ctx, input.Thread, input.Frame)
+		if err != nil {
+			return nil, nil, err
+		}
+		return textResult("frame #" + strconv.Itoa(input.Frame) + ": " + variables.Frame.Text() + "\n" + variables.Text()), nil, nil
 	})
 }
 
@@ -648,10 +685,31 @@ func (s *Server) debugLLDB(ctx context.Context, req *mcp.CallToolRequest, input 
 	})
 }
 
-func (s *Server) symbols(_ context.Context, _ *mcp.CallToolRequest, input symbolsInput) (*mcp.CallToolResult, any, error) {
+func (s *Server) symbols(ctx context.Context, req *mcp.CallToolRequest, input symbolsInput) (*mcp.CallToolResult, any, error) {
 	developer, err := s.developer()
 	if err != nil {
 		return nil, nil, err
+	}
+	if input.FetchSystem {
+		return mcp.StartTaskFor(ctx, req, func(ctx context.Context, _ *mcp.ServerTask) (*mcp.CallToolResult, any, error) {
+			token := req.Params.GetProgressToken()
+			var reported int64
+			path, err := developer.FetchSystemSymbols(ctx, func(received, total int64) {
+				// A notification for each hundredth of the file.
+				if token == nil || total == 0 || received*100/total == reported {
+					return
+				}
+				reported = received * 100 / total
+				_ = req.Session.NotifyProgress(ctx, &mcp.ProgressNotificationParams{
+					ProgressToken: token, Progress: float64(reported), Total: 100,
+					Message: strconv.FormatInt(received>>20, 10) + " of " + strconv.FormatInt(total>>20, 10) + " MiB",
+				})
+			})
+			if err != nil {
+				return nil, nil, err
+			}
+			return textResult("the system libraries' symbols are at " + path), nil, nil
+		})
 	}
 	builds := developer.Symbols.Builds()
 	title := strconv.Itoa(len(builds)) + " builds known"

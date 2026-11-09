@@ -69,6 +69,7 @@ func (r *Run) startDebugger(ctx context.Context, launched bool, breakpoints []st
 		client.Close()
 		return err
 	}
+	session.SetSystemSymbols(r.manager.SystemSymbols)
 	debug := &debugState{session: session, stopped: make(chan struct{})}
 	close(debug.stopped)
 	r.access.Lock()
@@ -399,6 +400,29 @@ func (r *Run) Backtrace(ctx context.Context, threadIndex, frames int, others boo
 		return err
 	})
 	return snapshot, err
+}
+
+// Variables answers the variables in scope at a frame of a thread's stack, the innermost
+// frame being 0: the thread by its index as a stop lists them, or the stopped one for 0.
+func (r *Run) Variables(ctx context.Context, threadIndex, frame int) (*debugger.FrameVariables, error) {
+	var variables *debugger.FrameVariables
+	err := r.whileStopped(ctx, func(session *debugger.Session, stopped uint64) error {
+		threads, err := session.Client().Threads(ctx)
+		if err != nil {
+			return err
+		}
+		if threadIndex > len(threads) {
+			return E.New("the process has ", len(threads), " threads")
+		}
+		for index := range threads {
+			if threadIndex > 0 && index == threadIndex-1 || threadIndex <= 0 && threads[index].ID == stopped {
+				variables, err = session.Variables(ctx, threads[index], frame)
+				return err
+			}
+		}
+		return E.New("the stopped thread is gone")
+	})
+	return variables, err
 }
 
 // Evaluate answers the description of an object's address or of one Objective-C message.

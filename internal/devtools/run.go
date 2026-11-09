@@ -2,6 +2,7 @@ package devtools
 
 import (
 	"context"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,8 +30,11 @@ type Host interface {
 type Manager struct {
 	host    Host
 	Symbols *symbols.Store
-	logger  logger.ContextLogger
-	ctx     context.Context
+	// SystemSymbols is where the names of the system libraries' local symbols are kept as
+	// the debugger reads them from the device; empty leaves them unnamed.
+	SystemSymbols string
+	logger        logger.ContextLogger
+	ctx           context.Context
 
 	access   sync.Mutex
 	runs     []*Run
@@ -41,13 +45,21 @@ type Manager struct {
 // runsKept is how many runs the manager keeps, the ended ones included.
 const runsKept = 8
 
+// systemSymbolsFolder is the folder of the symbols directory that keeps what was read of
+// the names of the system libraries' local symbols, by shared cache.
+const systemSymbolsFolder = "System"
+
 // New makes a manager for a device. The symbols are kept in a directory, and ctx ends the
 // runs with the server.
 func New(ctx context.Context, host Host, symbolsDirectory string, contextLogger logger.ContextLogger) *Manager {
 	if contextLogger == nil {
 		contextLogger = logger.NOP()
 	}
-	return &Manager{host: host, Symbols: symbols.NewStore(symbolsDirectory), logger: contextLogger, ctx: ctx}
+	m := &Manager{host: host, Symbols: symbols.NewStore(symbolsDirectory), logger: contextLogger, ctx: ctx}
+	if symbolsDirectory != "" {
+		m.SystemSymbols = filepath.Join(symbolsDirectory, systemSymbolsFolder)
+	}
+	return m
 }
 
 // StartOptions is how a run starts.
