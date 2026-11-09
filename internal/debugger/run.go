@@ -87,6 +87,7 @@ func (s *Session) arrive(event debugserver.StopEvent) debugserver.StopEvent {
 	s.stop = event
 	// The process ran: it may have loaded libraries since.
 	s.imagesChecked = false
+	s.cache.refused = false
 	if event.Kind != debugserver.StopStopped {
 		s.ended = true
 		return event
@@ -386,8 +387,10 @@ func (s *Session) stepOut(ctx context.Context, thread uint64, registers debugser
 // Detach lets the process go on without the debugger, taking the breakpoints out first.
 func (s *Session) Detach(ctx context.Context) error {
 	if s.Ended() {
+		s.releaseCache(ctx)
 		return s.client.Close()
 	}
+	s.releaseCache(ctx)
 	for address := range s.sites {
 		_ = s.client.RemoveBreakpoint(ctx, address)
 	}

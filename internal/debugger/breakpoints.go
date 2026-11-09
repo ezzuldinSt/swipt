@@ -40,6 +40,9 @@ func (s *Session) AddBreakpoint(ctx context.Context, thread uint64, spec string)
 	if err := s.checkStopped(); err != nil {
 		return nil, err
 	}
+	// The place a breakpoint lands is shown to who set it, by name.
+	s.cache.naming = true
+	defer func() { s.cache.naming = false }()
 	spec = strings.TrimSpace(spec)
 	if spec == "" {
 		return nil, E.New("an empty breakpoint specification")

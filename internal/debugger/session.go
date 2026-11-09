@@ -52,6 +52,8 @@ type Session struct {
 	calls      callState
 	// interrupted tells that Interrupt asked for the stop under way.
 	interrupted bool
+	// cache names the local symbols of the system's libraries.
+	cache cacheState
 }
 
 // imageTable is the symbols of a loaded image.
@@ -288,8 +290,15 @@ func (s *Session) Symbolicate(ctx context.Context, address uint64, returnAddress
 	if returnAddress && lookup > 0 {
 		lookup--
 	}
-	if function, ok := entry.table.Lookup(lookup); ok {
+	function, named := entry.table.Lookup(lookup)
+	if named {
 		frame.Function, frame.Offset = function.Name, fileAddress-function.Start
+	}
+	if !entry.local && function.Name == "" {
+		// A library of the shared cache keeps the names of its local symbols apart.
+		if name, start, found := s.systemName(ctx, image, lookup); found && (!named || start >= function.Start) {
+			frame.Function, frame.Offset = name, fileAddress-start
+		}
 	}
 	if debug := entry.table.Debug; debug != nil {
 		if name, start, ok := debug.FunctionName(lookup); ok && name != "" {
