@@ -32,8 +32,6 @@ const (
 	nlistType   = 0x0e
 	nlistInSect = 0x0e
 
-	sectionAttributesExecutable = 0x80000400 // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
-
 	headerSize = 32
 	// commandsLimit bounds the load commands read, which a few kilobytes hold.
 	commandsLimit = 1 << 20

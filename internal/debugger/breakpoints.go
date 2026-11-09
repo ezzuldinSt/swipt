@@ -2,6 +2,7 @@ package debugger
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -185,7 +186,7 @@ func (s *Session) resolveFunction(ctx context.Context, thread uint64, name strin
 		}
 	}
 	if len(addresses) > 0 {
-		sort.Slice(addresses, func(i, j int) bool { return addresses[i] < addresses[j] })
+		slices.Sort(addresses)
 		return addresses, nil
 	}
 	if strings.HasPrefix(name, "-[") || strings.HasPrefix(name, "+[") {
@@ -281,10 +282,8 @@ func (s *Session) BreakpointAt(address uint64) (Breakpoint, bool) {
 	s.access.Lock()
 	defer s.access.Unlock()
 	for _, breakpoint := range s.breakpoints {
-		for _, at := range breakpoint.Addresses {
-			if at == address {
-				return *breakpoint, true
-			}
+		if slices.Contains(breakpoint.Addresses, address) {
+			return *breakpoint, true
 		}
 	}
 	return Breakpoint{}, false

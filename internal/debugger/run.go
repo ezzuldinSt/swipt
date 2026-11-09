@@ -3,6 +3,7 @@ package debugger
 import (
 	"context"
 	"encoding/binary"
+	"slices"
 	"strconv"
 	"time"
 
@@ -84,6 +85,8 @@ func (s *Session) arrive(event debugserver.StopEvent) debugserver.StopEvent {
 	s.access.Lock()
 	defer s.access.Unlock()
 	s.stop = event
+	// The process ran: it may have loaded libraries since.
+	s.imagesChecked = false
 	if event.Kind != debugserver.StopStopped {
 		s.ended = true
 		return event
@@ -222,10 +225,8 @@ func (s *Session) userBreakpointAt(address uint64) bool {
 	s.access.Lock()
 	defer s.access.Unlock()
 	for _, breakpoint := range s.breakpoints {
-		for _, at := range breakpoint.Addresses {
-			if at == address {
-				return true
-			}
+		if slices.Contains(breakpoint.Addresses, address) {
+			return true
 		}
 	}
 	return false

@@ -6,6 +6,7 @@ package debugserver
 import (
 	"bufio"
 	"encoding/hex"
+	"errors"
 	"io"
 	"strconv"
 	"strings"
@@ -118,7 +119,7 @@ func readPayload(reader *bufio.Reader, checked bool) ([]byte, error) {
 }
 
 func unexpectedEnd(err error) error {
-	if err == io.EOF {
+	if errors.Is(err, io.EOF) {
 		return io.ErrUnexpectedEOF
 	}
 	return err

@@ -33,8 +33,15 @@ type Session struct {
 	// is in none of them; tables are their symbols by load address.
 	images []debugserver.Image
 	tables map[uint64]*imageTable
-	stop   debugserver.StopEvent
-	ended  bool
+	// imagesInfo is where the dynamic linker keeps its list of images in the process, and
+	// imagesKey the list's count and address when the images were read: a stop after which
+	// they differ has loaded or unloaded a library. imagesChecked tells that the list was
+	// compared since the last stop.
+	imagesInfo    uint64
+	imagesKey     [16]byte
+	imagesChecked bool
+	stop          debugserver.StopEvent
+	ended         bool
 
 	breakpoints map[int]*Breakpoint
 	nextID      int
@@ -100,11 +107,43 @@ func (s *Session) loadImages(ctx context.Context) error {
 	}
 	sort.SliceStable(images, func(i, j int) bool { return images[i].LoadAddress < images[j].LoadAddress })
 	s.images = images
+	s.imagesKey, _ = s.imageListKey(ctx)
+	s.imagesChecked = true
 	return nil
 }
 
-// Images lists the process's loaded images, sorted by address.
+// imageListKey reads the count and the address of the dynamic linker's image list: the
+// second and third fields of dyld_all_image_infos, after its version (mach-o/dyld_images.h),
+// which debugserver locates with qShlibInfoAddr.
+func (s *Session) imageListKey(ctx context.Context) (key [16]byte, ok bool) {
+	if s.imagesInfo == 0 {
+		reply, err := s.client.Conn().Request(ctx, "qShlibInfoAddr")
+		if err != nil {
+			return key, false
+		}
+		address, err := strconv.ParseUint(reply, 16, 64)
+		if err != nil || address == 0 {
+			return key, false
+		}
+		s.imagesInfo = address
+	}
+	data, err := s.client.ReadMemory(ctx, s.imagesInfo, 16)
+	if err != nil || len(data) < 16 {
+		return key, false
+	}
+	copy(key[:], data)
+	return key, true
+}
+
+// Images lists the process's loaded images, sorted by address. After a stop the list is
+// read again when the dynamic linker's own list changed.
 func (s *Session) Images(ctx context.Context) ([]debugserver.Image, error) {
+	if s.images != nil && !s.imagesChecked {
+		s.imagesChecked = true
+		if key, ok := s.imageListKey(ctx); !ok || key != s.imagesKey {
+			s.images = nil
+		}
+	}
 	if s.images == nil {
 		if err := s.loadImages(ctx); err != nil {
 			return nil, err
@@ -117,10 +156,11 @@ func (s *Session) Images(ctx context.Context) ([]debugserver.Image, error) {
 // since the process may have loaded a library since.
 func (s *Session) imageAt(ctx context.Context, address uint64) (*debugserver.Image, bool) {
 	for attempt := range 2 {
-		if s.images == nil || attempt == 1 {
-			if err := s.loadImages(ctx); err != nil {
-				return nil, false
-			}
+		if attempt == 1 {
+			s.images = nil
+		}
+		if _, err := s.Images(ctx); err != nil {
+			return nil, false
 		}
 		// The image with the greatest load address at or below the address is the only
 		// candidate whose __TEXT can hold it; other segments of the shared cache's

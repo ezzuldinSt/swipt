@@ -169,7 +169,7 @@ func (c *Crash) Resolve(frame CrashFrame, lookup SymbolLookup) ResolvedFrame {
 
 func (f ResolvedFrame) text() string {
 	var text strings.Builder
-	text.WriteString(fmt.Sprintf("%-28s 0x%012x ", truncateName(f.Image, 28), f.Address))
+	fmt.Fprintf(&text, "%-28s 0x%012x ", truncateName(f.Image, 28), f.Address)
 	if f.Function == "" {
 		text.WriteString("???")
 	} else {
@@ -217,7 +217,7 @@ func (c *Crash) Render(options RenderOptions) string {
 	var text strings.Builder
 	line := func(label, value string) {
 		if value != "" {
-			text.WriteString(fmt.Sprintf("%-14s %s\n", label+":", value))
+			fmt.Fprintf(&text, "%-14s %s\n", label+":", value)
 		}
 	}
 	line("Process", c.Process+" ["+strconv.Itoa(c.PID)+"]")
@@ -261,14 +261,14 @@ func (c *Crash) Render(options RenderOptions) string {
 	writeFrames := func(frames []CrashFrame) {
 		for index, frame := range frames {
 			if options.Frames > 0 && index >= options.Frames {
-				text.WriteString(fmt.Sprintf("    … %d more frames\n", len(frames)-index))
+				fmt.Fprintf(&text, "    … %d more frames\n", len(frames)-index)
 				break
 			}
 			resolved := c.Resolve(frame, options.Lookup)
 			if !resolved.Local && c.appImage(frame.Image) {
 				missing[frame.Image] = true
 			}
-			text.WriteString(fmt.Sprintf("%-3d %s\n", index, resolved.text()))
+			fmt.Fprintf(&text, "%-3d %s\n", index, resolved.text())
 		}
 	}
 	if len(c.LastException) > 0 {

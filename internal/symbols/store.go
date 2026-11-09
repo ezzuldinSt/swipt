@@ -150,9 +150,10 @@ func isArchive(path string) bool {
 func (s *Store) addDirectory(root string, note func(Build)) error {
 	seen := 0
 	rootDepth := strings.Count(filepath.Clean(root), string(filepath.Separator))
-	return filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
+	return filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
+		// A folder that cannot be read is passed over.
+		if walkErr != nil {
+			return fs.SkipDir
 		}
 		if entry.IsDir() {
 			name := entry.Name()

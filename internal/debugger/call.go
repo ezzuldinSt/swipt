@@ -96,6 +96,19 @@ func (s *Session) trap(ctx context.Context) (uint64, error) {
 	if s.returnTrap != 0 {
 		return s.returnTrap, nil
 	}
+	address, err := s.EntryAddress(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if err = s.insertSite(ctx, address); err != nil {
+		return 0, E.Cause(err, "set the breakpoint calls return to")
+	}
+	s.returnTrap = address
+	return address, nil
+}
+
+// EntryAddress is the process address of the executable's entry point, its main function.
+func (s *Session) EntryAddress(ctx context.Context) (uint64, error) {
 	image, err := s.mainImage(ctx)
 	if err != nil {
 		return 0, err
@@ -106,14 +119,9 @@ func (s *Session) trap(ctx context.Context) (uint64, error) {
 	}
 	address := entry.table.Binary.Entry
 	if address == 0 {
-		return 0, E.New("the executable names no entry point for calls to return to")
+		return 0, E.New("the executable names no entry point")
 	}
-	address += image.Slide()
-	if err = s.insertSite(ctx, address); err != nil {
-		return 0, E.Cause(err, "set the breakpoint calls return to")
-	}
-	s.returnTrap = address
-	return address, nil
+	return address + image.Slide(), nil
 }
 
 // Call calls a function in the stopped process on one of its threads, with up to eight

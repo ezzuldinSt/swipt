@@ -2,6 +2,7 @@ package symbols
 
 import (
 	"debug/dwarf"
+	"errors"
 	"io"
 	"path"
 	"sort"
@@ -125,7 +126,7 @@ func (d *Debug) addLines(unit *dwarf.Entry) {
 	var row dwarf.LineEntry
 	for {
 		if err = lines.Next(&row); err != nil {
-			if err != io.EOF {
+			if !errors.Is(err, io.EOF) {
 				d.buildErr = err
 			}
 			return

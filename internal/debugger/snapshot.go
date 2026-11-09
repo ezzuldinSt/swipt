@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/swipt-automation/swipt/internal/coredevice/debugserver"
 )
 
@@ -66,6 +67,16 @@ func (s *Session) reasonText(event debugserver.StopEvent) (string, *Breakpoint) 
 // Snapshot describes the stopped process: frames is how many frames of the stopped thread
 // to walk, and others whether the other threads' top frames are named too.
 func (s *Session) Snapshot(ctx context.Context, frames int, others bool) (*Snapshot, error) {
+	return s.snapshot(ctx, 0, frames, others)
+}
+
+// SnapshotOf is Snapshot with the stack of another thread: the one at an index of the
+// thread list, from 1.
+func (s *Session) SnapshotOf(ctx context.Context, threadIndex, frames int, others bool) (*Snapshot, error) {
+	return s.snapshot(ctx, threadIndex, frames, others)
+}
+
+func (s *Session) snapshot(ctx context.Context, threadIndex, frames int, others bool) (*Snapshot, error) {
 	event := s.LastStop()
 	snapshot := &Snapshot{PID: s.pid, State: "stopped", Thread: event.Thread}
 	snapshot.Reason, snapshot.Breakpoint = s.reasonText(event)
@@ -81,15 +92,31 @@ func (s *Session) Snapshot(ctx context.Context, frames int, others bool) (*Snaps
 	if err != nil {
 		return nil, err
 	}
+	if threadIndex > len(threads) {
+		return nil, E.New("the process has ", len(threads), " threads")
+	}
+	stopped := event.Thread
+	if threadIndex > 0 {
+		snapshot.Thread = threads[threadIndex-1].ID
+	} else if s.Interrupted() && len(threads) > 0 {
+		// A process paused as it ran stopped on no thread in particular: its first thread,
+		// the main one, is shown.
+		snapshot.Thread = threads[0].ID
+		for _, thread := range threads {
+			snapshot.Thread = min(snapshot.Thread, thread.ID)
+		}
+	}
 	for index, thread := range threads {
 		state := ThreadState{ID: thread.ID, Index: index + 1}
-		if thread.ID == event.Thread || snapshot.Thread == 0 && index == 0 {
+		if thread.ID == snapshot.Thread || snapshot.Thread == 0 && index == 0 {
 			snapshot.Thread = thread.ID
 			snapshot.Frames = s.Backtrace(ctx, thread, frames)
 			if len(snapshot.Frames) > 0 {
 				state.Top = snapshot.Frames[0]
 			}
-			state.Reason = snapshot.Reason
+			if thread.ID == stopped {
+				state.Reason = snapshot.Reason
+			}
 		} else {
 			if thread.Exception != 0 {
 				state.Reason = thread.Event().Text()
