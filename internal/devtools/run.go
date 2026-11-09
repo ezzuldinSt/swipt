@@ -1,0 +1,547 @@
+package devtools
+
+import (
+	"context"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/common/logger"
+	"github.com/swipt-automation/swipt/internal/coredevice"
+	"github.com/swipt-automation/swipt/internal/coredevice/apps"
+	"github.com/swipt-automation/swipt/internal/coredevice/crashreports"
+	"github.com/swipt-automation/swipt/internal/coredevice/ostrace"
+	"github.com/swipt-automation/swipt/internal/symbols"
+)
+
+// Host is the device as the manager uses it.
+type Host interface {
+	// UseDevice holds the device's connection for work that outlasts a call: the context
+	// ends when the connection drops, and release lets it go.
+	UseDevice(ctx context.Context) (device *coredevice.Device, connection context.Context, release func(), err error)
+	CrashReports(ctx context.Context) ([]crashreports.Report, error)
+	CrashReport(ctx context.Context, name string) ([]byte, error)
+}
+
+// Manager keeps the runs of apps on the device and the symbols of this computer's builds.
+type Manager struct {
+	host    Host
+	Symbols *symbols.Store
+	logger  logger.ContextLogger
+	ctx     context.Context
+
+	access   sync.Mutex
+	runs     []*Run
+	sequence int
+	bridges  []*LLDBBridge
+}
+
+// runsKept is how many runs the manager keeps, the ended ones included.
+const runsKept = 8
+
+// New makes a manager for a device. The symbols are kept in a directory, and ctx ends the
+// runs with the server.
+func New(ctx context.Context, host Host, symbolsDirectory string, contextLogger logger.ContextLogger) *Manager {
+	if contextLogger == nil {
+		contextLogger = logger.NOP()
+	}
+	return &Manager{host: host, Symbols: symbols.NewStore(symbolsDirectory), logger: contextLogger, ctx: ctx}
+}
+
+// StartOptions is how a run starts.
+type StartOptions struct {
+	// Bundle is the app's bundle identifier.
+	Bundle      string
+	Arguments   []string
+	Environment map[string]string
+	// Debug holds a debugger on the process from its first instruction; Breakpoints are
+	// set before the app's own code runs.
+	Debug       bool
+	Breakpoints []string
+	// LogLevel is the least severe level of the unified log that is kept: debug, info,
+	// default, error or fault; default when empty. None keeps no log entries.
+	LogLevel string
+	// SystemLog keeps the log entries of Apple's own subsystems too. Without it only their
+	// errors and faults are kept: the frameworks log a great deal as an app runs.
+	SystemLog bool
+	// suspended leaves the process stopped at its first instruction for a debugger outside
+	// the manager to take.
+	suspended bool
+}
+
+// LogLevelNone, as StartOptions.LogLevel, keeps the unified log out of a run.
+const LogLevelNone = "none"
+
+// Run is one run of an app: its process, the events it produced and, when asked for, the
+// debugger on it.
+type Run struct {
+	ID      string
+	Bundle  string
+	PID     uint64
+	Started time.Time
+
+	manager *Manager
+	log     *eventLog
+	ctx     context.Context
+	cancel  context.CancelFunc
+	device  *coredevice.Device
+	release func()
+	once    sync.Once
+
+	access sync.Mutex
+	ended  bool
+	// outcome says how the process ended, and crash names its crash report.
+	outcome string
+	crash   string
+	// recent holds the texts lately printed and logged, to drop the copy of a line that
+	// comes both ways: NSLog writes to the standard error and to the log.
+	recentOutput, recentLog []recentLine
+
+	debug *debugState
+}
+
+type recentLine struct {
+	text string
+	at   time.Time
+}
+
+func (m *Manager) newRun(bundle string) (*Run, error) {
+	device, connection, release, err := m.host.UseDevice(m.ctx)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithCancel(connection)
+	m.access.Lock()
+	m.sequence++
+	run := &Run{
+		ID: strconv.Itoa(m.sequence), Bundle: bundle, Started: time.Now(), manager: m, log: newEventLog(),
+		ctx: ctx, cancel: cancel, device: device, release: release,
+	}
+	m.runs = append(m.runs, run)
+	var dropped []*Run
+	if len(m.runs) > runsKept {
+		// The oldest ended runs go first; a run still going is kept.
+		kept := m.runs[:0]
+		excess := len(m.runs) - runsKept
+		for _, old := range m.runs {
+			if excess > 0 && old != run && old.Ended() {
+				dropped = append(dropped, old)
+				excess--
+				continue
+			}
+			kept = append(kept, old)
+		}
+		m.runs = kept
+	}
+	m.access.Unlock()
+	for _, old := range dropped {
+		old.close()
+	}
+	return run, nil
+}
+
+// Start launches an app and gathers its events. An app of that bundle that runs already
+// is ended first, so the new process has the run's standard streams.
+func (m *Manager) Start(ctx context.Context, options StartOptions) (*Run, error) {
+	if options.Bundle == "" {
+		return nil, E.New("a run needs the app's bundle identifier")
+	}
+	least, err := logLevel(options.LogLevel)
+	if err != nil {
+		return nil, err
+	}
+	run, err := m.newRun(options.Bundle)
+	if err != nil {
+		return nil, err
+	}
+	stdio, err := apps.OpenStdio(ctx, run.device)
+	if err != nil {
+		run.close()
+		m.forget(run)
+		return nil, err
+	}
+	pid, err := apps.LaunchWith(ctx, run.device, apps.LaunchOptions{
+		BundleID: options.Bundle, Arguments: options.Arguments, Environment: options.Environment,
+		TerminateExisting: true, StartStopped: options.Debug || options.suspended, Stdio: stdio,
+	})
+	if err != nil {
+		stdio.Close()
+		run.close()
+		m.forget(run)
+		return nil, err
+	}
+	run.PID = pid
+	run.log.add(KindState, "launched "+options.Bundle+" as process "+strconv.FormatUint(pid, 10), nil)
+	go run.readOutput(stdio)
+	if least != nil {
+		go run.streamLog(*least, options.SystemLog)
+	}
+	if options.Debug {
+		if err = run.startDebugger(ctx, true, options.Breakpoints); err != nil {
+			// Without its debugger the process would stay stopped at its first instruction.
+			_ = apps.Kill(context.WithoutCancel(ctx), run.device, pid)
+			run.log.add(KindState, "the debugger did not attach: "+err.Error(), nil)
+			go run.waitEnd()
+			return run, E.Cause(err, "attach the debugger to ", options.Bundle)
+		}
+	}
+	go run.waitEnd()
+	return run, nil
+}
+
+func logLevel(name string) (*ostrace.Level, error) {
+	switch strings.ToLower(name) {
+	case LogLevelNone:
+		return nil, nil
+	case "":
+		name = "default"
+	}
+	level, known := ostrace.ParseLevel(name)
+	if !known {
+		return nil, E.New("unknown log level ", strconv.Quote(name), "; the levels are debug, info, default, error, fault and none")
+	}
+	return &level, nil
+}
+
+func (m *Manager) forget(run *Run) {
+	m.access.Lock()
+	defer m.access.Unlock()
+	for index, it := range m.runs {
+		if it == run {
+			m.runs = append(m.runs[:index], m.runs[index+1:]...)
+			return
+		}
+	}
+}
+
+// Run finds a run by its identifier; an empty one names the newest.
+func (m *Manager) Run(id string) (*Run, error) {
+	m.access.Lock()
+	defer m.access.Unlock()
+	if len(m.runs) == 0 {
+		return nil, E.New("no app was run or attached to yet")
+	}
+	if id == "" {
+		return m.runs[len(m.runs)-1], nil
+	}
+	for _, run := range m.runs {
+		if run.ID == id {
+			return run, nil
+		}
+	}
+	return nil, E.New("no run ", id)
+}
+
+// Runs lists the runs, oldest first.
+func (m *Manager) Runs() []*Run {
+	m.access.Lock()
+	defer m.access.Unlock()
+	return append([]*Run(nil), m.runs...)
+}
+
+// Close ends every run's hold on the device; a process under a debugger is let go.
+func (m *Manager) Close() {
+	m.access.Lock()
+	runs, bridges := m.runs, m.bridges
+	m.runs, m.bridges = nil, nil
+	m.access.Unlock()
+	for _, run := range runs {
+		run.close()
+	}
+	for _, bridge := range bridges {
+		bridge.Close()
+	}
+}
+
+// readOutput turns what the process prints into events until the device closes the stream,
+// which it does when the process ends.
+func (r *Run) readOutput(stdio *apps.Stdio) {
+	defer stdio.Close()
+	stop := context.AfterFunc(r.ctx, func() { stdio.Close() })
+	defer stop()
+	lines := newLineSplitter(func(line string) {
+		if r.duplicate(&r.recentLog, &r.recentOutput, printedMessage(line)) {
+			return
+		}
+		r.log.add(KindOutput, line, nil)
+	})
+	buffer := make([]byte, 32<<10)
+	for {
+		n, err := stdio.Read(buffer)
+		if n > 0 {
+			lines.write(buffer[:n])
+		}
+		if err != nil {
+			lines.flush()
+			return
+		}
+	}
+}
+
+// printedMessage is the message of a line NSLog printed, which leads with the time, the
+// process and its identifiers: "2026-11-09 23:28:36.251077+0100 Name[pid:tid] message".
+func printedMessage(line string) string {
+	if len(line) < 32 || line[4] != '-' || line[7] != '-' || line[10] != ' ' {
+		return line
+	}
+	if end := strings.Index(line, "] "); end > 0 && end < 200 {
+		return line[end+2:]
+	}
+	return line
+}
+
+// duplicateWindow is how long a text is remembered to drop its copy from the other stream.
+const duplicateWindow = 3 * time.Second
+
+// duplicate tells whether a text just came by the other way, and remembers it for its own.
+func (r *Run) duplicate(other, own *[]recentLine, message string) bool {
+	now := time.Now()
+	r.access.Lock()
+	defer r.access.Unlock()
+	for index, line := range *other {
+		if now.Sub(line.at) < duplicateWindow && line.text == message {
+			*other = append((*other)[:index], (*other)[index+1:]...)
+			return true
+		}
+	}
+	*own = append(*own, recentLine{text: message, at: now})
+	if len(*own) > 64 {
+		*own = (*own)[len(*own)-64:]
+	}
+	return false
+}
+
+// systemSubsystem tells whether a log entry comes from one of Apple's own subsystems.
+func systemSubsystem(subsystem string) bool {
+	return strings.HasPrefix(subsystem, "com.apple.")
+}
+
+// streamLog turns the process's unified log into events until the run ends. system keeps
+// the entries of Apple's subsystems below the error level too.
+func (r *Run) streamLog(least ostrace.Level, system bool) {
+	errorLevel, _ := ostrace.ParseLevel("error")
+	var lastText string
+	var lastAt time.Time
+	for r.ctx.Err() == nil {
+		stream, err := ostrace.Start(r.ctx, r.device, int(r.PID))
+		if err != nil {
+			if r.ctx.Err() == nil {
+				r.log.add(KindState, "the log stream did not start: "+err.Error(), nil)
+			}
+			return
+		}
+		stop := context.AfterFunc(r.ctx, func() { stream.Close() })
+		for {
+			entry, err := stream.Next()
+			if err != nil {
+				break
+			}
+			if entry.Level.Rank() < least.Rank() {
+				continue
+			}
+			if !system && systemSubsystem(entry.Subsystem) && entry.Level.Rank() < errorLevel.Rank() {
+				continue
+			}
+			// A message repeated at once, as a framework does in a loop, is kept once.
+			if now := time.Now(); entry.Message == lastText && now.Sub(lastAt) < duplicateWindow {
+				lastAt = now
+				continue
+			} else {
+				lastText, lastAt = entry.Message, now
+			}
+			if r.duplicate(&r.recentOutput, &r.recentLog, entry.Message) {
+				continue
+			}
+			source := entry.Subsystem
+			if entry.Category != "" {
+				source += ":" + entry.Category
+			}
+			// The event keeps the time it arrived, as the output does, so the two read in
+			// order; the device's clock differs from this computer's.
+			r.log.add(KindLog, entry.Message, func(event *Event) {
+				event.Level, event.Source = entry.Level.String(), source
+			})
+		}
+		stop()
+		stream.Close()
+		if r.Ended() {
+			return
+		}
+		// The stream broke while the process lives: start it again after a moment.
+		select {
+		case <-r.ctx.Done():
+			return
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+// waitEnd waits for the process to end, then looks for its crash report.
+func (r *Run) waitEnd() {
+	termination, err := apps.WaitTermination(r.ctx, r.device, r.PID)
+	if r.ctx.Err() != nil {
+		return
+	}
+	outcome := "exited with status " + strconv.Itoa(termination.ExitCode)
+	if err != nil {
+		outcome = "ended (" + err.Error() + ")"
+	}
+	r.finish(outcome)
+}
+
+// finish marks the run ended once, lets the last output and log entries arrive, and looks
+// for the crash report of its process.
+func (r *Run) finish(outcome string) {
+	r.access.Lock()
+	if r.ended {
+		r.access.Unlock()
+		return
+	}
+	r.ended, r.outcome = true, outcome
+	r.access.Unlock()
+	r.log.add(KindState, "process "+strconv.FormatUint(r.PID, 10)+" "+outcome, nil)
+	r.debugEnded()
+	go func() {
+		// The streams are read on while the crash report is looked for, for what was still
+		// on its way.
+		r.findCrash()
+		time.Sleep(500 * time.Millisecond)
+		r.close()
+	}()
+}
+
+// crashWait is how long after a process ended its crash report is looked for: the device
+// writes it a moment after.
+const crashWait = 8 * time.Second
+
+// findCrash looks for the crash report of the run's process, and adds its summary.
+func (r *Run) findCrash() bool {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.ctx), crashWait+10*time.Second)
+	defer cancel()
+	deadline := time.Now().Add(crashWait)
+	for {
+		reports, err := r.manager.host.CrashReports(ctx)
+		if err == nil {
+			for _, report := range reports {
+				if report.PID != int(r.PID) || report.Date.Before(r.Started.Add(-time.Minute)) {
+					continue
+				}
+				r.reportCrash(ctx, report)
+				return true
+			}
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+func (r *Run) reportCrash(ctx context.Context, report crashreports.Report) {
+	r.access.Lock()
+	r.crash = report.Name
+	r.access.Unlock()
+	text := "crash report " + report.Name + ": " + report.Exception
+	if data, err := r.manager.host.CrashReport(ctx, report.Name); err == nil {
+		if crash, err := crashreports.ParseCrash(data); err == nil {
+			text = "crash report " + report.Name + "\n" + crash.Summary(r.manager.Symbols.Table, 12)
+		}
+	}
+	r.log.add(KindCrash, text, nil)
+}
+
+// Ended tells whether the run's process has ended.
+func (r *Run) Ended() bool {
+	r.access.Lock()
+	defer r.access.Unlock()
+	return r.ended
+}
+
+// Status is a run in a few words.
+type Status struct {
+	ID      string `json:"id"`
+	Bundle  string `json:"bundle"`
+	PID     uint64 `json:"pid"`
+	Started string `json:"started"`
+	// State is running, stopped (in the debugger) or ended.
+	State string `json:"state"`
+	// Outcome says how an ended process ended, and Crash names its crash report.
+	Outcome  string `json:"outcome,omitempty"`
+	Crash    string `json:"crash,omitempty"`
+	Debugger bool   `json:"debugger"`
+	// Last is the sequence number of the run's newest event.
+	Last uint64 `json:"last"`
+}
+
+// Status answers the run's state.
+func (r *Run) Status() Status {
+	r.access.Lock()
+	status := Status{ID: r.ID, Bundle: r.Bundle, PID: r.PID, Started: r.Started.Format(time.RFC3339), State: "running", Outcome: r.outcome, Crash: r.crash, Last: r.log.last()}
+	ended, debug := r.ended, r.debug
+	r.access.Unlock()
+	switch {
+	case ended:
+		status.State = "ended"
+	case debug != nil:
+		status.Debugger = true
+		if !debug.isRunning() {
+			status.State = "stopped"
+		}
+	}
+	return status
+}
+
+// Text writes the status in a line.
+func (s Status) Text() string {
+	text := "run " + s.ID + ": " + s.Bundle + " [" + strconv.FormatUint(s.PID, 10) + "] " + s.State
+	if s.Debugger {
+		text += " under the debugger"
+	}
+	if s.Outcome != "" {
+		text += ", " + s.Outcome
+	}
+	if s.Crash != "" {
+		text += ", crash report " + s.Crash
+	}
+	return text
+}
+
+// Events answers the run's events after a sequence number, waiting up to wait for one when
+// there is none yet; next is the number to pass the next time.
+func (r *Run) Events(ctx context.Context, since uint64, limit int, wait time.Duration) (events []Event, next uint64, dropped uint64) {
+	r.log.wait(ctx, since, wait)
+	return r.log.since(since, limit)
+}
+
+// Stop ends the run's process.
+func (r *Run) Stop(ctx context.Context) error {
+	if r.Ended() {
+		return nil
+	}
+	if r.debug != nil {
+		if err := r.debugKill(ctx); err == nil {
+			r.finish("was ended")
+			return nil
+		}
+	}
+	if err := apps.Kill(ctx, r.device, r.PID); err != nil {
+		return err
+	}
+	r.finish("was ended")
+	return nil
+}
+
+// close lets go of the device; the events stay readable.
+func (r *Run) close() {
+	r.once.Do(func() {
+		r.debugClose()
+		r.cancel()
+		r.release()
+	})
+}

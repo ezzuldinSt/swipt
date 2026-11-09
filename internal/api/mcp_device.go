@@ -52,6 +52,12 @@ type crashReportInput struct {
 	Name string `json:"name" jsonschema:"The report's file name, as crash_reports lists it"`
 }
 
+type crashReportReadInput struct {
+	Name       string `json:"name" jsonschema:"The report's file name, as crash_reports lists it"`
+	Raw        bool   `json:"raw,omitempty" jsonschema:"Answer the .ips text as the device wrote it: a JSON header line, then the JSON body"`
+	AllThreads bool   `json:"allThreads,omitempty" jsonschema:"Write every thread's stack, not only the crashed thread's"`
+}
+
 func (s *Server) addDeviceTools(server *mcp.Server) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "logs",
@@ -68,7 +74,7 @@ func (s *Server) addDeviceTools(server *mcp.Server) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "crash_report",
 		Title:       "Read a crash report",
-		Description: "Read a crash report's .ips text: a JSON header line, then the JSON body with the threads",
+		Description: "Read a crash report as a crash log: the exception, the termination, and the crashed thread's stack with each frame named by the device's symbols or, for builds registered with the symbols tool, by this computer's, with file and line. A report that is not a crash, and raw, answer the .ips text",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 	}, s.crashReport)
 	mcp.AddTool(server, &mcp.Tool{
@@ -124,7 +130,7 @@ func (s *Server) crashReports(ctx context.Context, _ *mcp.CallToolRequest, input
 	return textResult(strings.Join(lines, "\n")), nil, nil
 }
 
-func (s *Server) crashReport(ctx context.Context, _ *mcp.CallToolRequest, input crashReportInput) (*mcp.CallToolResult, any, error) {
+func (s *Server) crashReport(ctx context.Context, _ *mcp.CallToolRequest, input crashReportReadInput) (*mcp.CallToolResult, any, error) {
 	phone, err := s.phone()
 	if err != nil {
 		return nil, nil, err
@@ -135,6 +141,11 @@ func (s *Server) crashReport(ctx context.Context, _ *mcp.CallToolRequest, input 
 	data, err := phone.CrashReport(ctx, input.Name)
 	if err != nil {
 		return nil, nil, err
+	}
+	if !input.Raw {
+		if text, rendered := s.renderCrash(data, input.AllThreads); rendered {
+			return textResult(text), nil, nil
+		}
 	}
 	return textResult(string(data)), nil, nil
 }
@@ -310,7 +321,20 @@ func (s *Server) installApp(ctx context.Context, req *mcp.CallToolRequest, input
 		if err != nil {
 			return nil, nil, err
 		}
-		return textResult(fmt.Sprintf("installed %s: %s %s (%s)", info.BundleID, info.Name, info.Version, info.Build)), nil, nil
+		text := fmt.Sprintf("installed %s: %s %s (%s)", info.BundleID, info.Name, info.Version, info.Build)
+		// The build's binaries are registered, so its crashes and stacks are named; a dSYM
+		// beside the archive adds files and lines.
+		if s.options.Developer != nil {
+			added, _ := s.options.Developer.Symbols.Add(input.Path)
+			for _, sibling := range debugSiblings(input.Path) {
+				more, _ := s.options.Developer.Symbols.Add(sibling)
+				added = append(added, more...)
+			}
+			if len(added) > 0 {
+				text += fmt.Sprintf("\nsymbols of %d builds registered", len(added))
+			}
+		}
+		return textResult(text), nil, nil
 	})
 }
 

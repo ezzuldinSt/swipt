@@ -18,6 +18,7 @@ import (
 	"github.com/swipt-automation/swipt/internal/automation"
 	"github.com/swipt-automation/swipt/internal/coredevice"
 	"github.com/swipt-automation/swipt/internal/device"
+	"github.com/swipt-automation/swipt/internal/devtools"
 	"github.com/swipt-automation/swipt/internal/graphics"
 	"github.com/swipt-automation/swipt/internal/log"
 )
@@ -25,6 +26,7 @@ import (
 const (
 	lockFile       = "server.lock"
 	swipletsFolder = "Swiplets"
+	symbolsFolder  = "Symbols"
 	shutdownGrace  = 2 * time.Second
 )
 
@@ -139,11 +141,13 @@ func Run(ctx context.Context, options Options) error {
 	}
 	viewerToken := hex.EncodeToString(secret[:])
 	liveView := newViewer(screens, connection.Phone(), viewerToken, options.Logs.NewLogger("viewer"))
+	developer := devtools.New(ctx, connection.Phone(), filepath.Join(directory, symbolsFolder), options.Logs.NewLogger("developer"))
+	defer developer.Close()
 	server := api.New(api.Options{
 		Device: connection, Swiplets: swiplets, Logs: options.Logs, Logger: options.Logs.NewLogger("api"),
 		AppVersion: options.Version, AppBuild: appBuild,
 		Shutdown: func() { stopOnce.Do(func() { close(stop) }) },
-		Viewer:   liveView,
+		Viewer:   liveView, Developer: developer,
 	})
 	advertisement, err := advertise(ctx, stored.Port)
 	if err != nil {

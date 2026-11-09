@@ -16,6 +16,7 @@ import (
 	"github.com/sagernet/sing/common/logger"
 	"github.com/swipt-automation/swipt/internal/automation"
 	"github.com/swipt-automation/swipt/internal/device"
+	"github.com/swipt-automation/swipt/internal/devtools"
 	"github.com/swipt-automation/swipt/internal/log"
 	"github.com/swipt-automation/swipt/internal/proto"
 
@@ -66,6 +67,8 @@ type Options struct {
 	// Viewer, when set, answers the requests under /viewer: a live view of the screen for a
 	// browser on this computer, which checks its own token.
 	Viewer http.Handler
+	// Developer, when set, runs apps with their output gathered and holds debuggers on them.
+	Developer *devtools.Manager
 }
 
 type Server struct {
