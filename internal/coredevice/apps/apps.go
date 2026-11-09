@@ -23,6 +23,8 @@ const (
 	launchFeature    = "com.apple.coredevice.feature.launchapplication"
 	processesFeature = "com.apple.coredevice.feature.listprocesses"
 	signalFeature    = "com.apple.coredevice.feature.sendsignaltoprocess"
+	// terminationFeature holds its reply until the process ends.
+	terminationFeature = "com.apple.coredevice.feature.monitorprocesstermination"
 
 	errorCodeProcessUnknown = 10004
 )
@@ -132,32 +134,71 @@ func stream(ctx context.Context, conn *xpc.Conn, input map[string]any) ([]any, e
 // the process list, or 0 when there is none; that token was not checked on a
 // device.
 func Launch(ctx context.Context, device *coredevice.Device, bundleID, payloadURL string, terminateExisting, animated bool) (uint64, error) {
+	return LaunchWith(ctx, device, LaunchOptions{BundleID: bundleID, PayloadURL: payloadURL, TerminateExisting: terminateExisting, WithoutAnimation: !animated})
+}
+
+// LaunchOptions is how an app starts.
+type LaunchOptions struct {
+	BundleID   string
+	PayloadURL string
+	// Arguments follow the executable's path in the process's arguments, and Environment
+	// is added to its environment.
+	Arguments   []string
+	Environment map[string]string
+	// TerminateExisting ends a process of the app that runs already; without it a running
+	// app comes to the front as it is, and keeps the standard streams it has.
+	TerminateExisting bool
+	WithoutAnimation  bool
+	// StartStopped leaves the process stopped before its first instruction, for a debugger
+	// to attach and resume it.
+	StartStopped bool
+	// Stdio, when set, receives the process's standard output and error and feeds its
+	// standard input (OpenStdio).
+	Stdio *Stdio
+}
+
+// LaunchWith starts an app and answers its process identifier.
+func LaunchWith(ctx context.Context, device *coredevice.Device, launch LaunchOptions) (uint64, error) {
 	open := map[string]any{}
-	if !animated {
+	if launch.WithoutAnimation {
 		// platformSpecificOptions reach FrontBoard as open options, and SpringBoard
 		// switches without its zoom for this key (SpringBoardServices, iOS 27 24A446;
 		// iPhone18,2, iOS 27.2 24B115).
 		open["__LaunchWithoutAnimation"] = true
 	}
 	platformOptions, _ := plist.Marshal(open, plist.XMLFormat)
+	arguments := make([]any, len(launch.Arguments))
+	for index, argument := range launch.Arguments {
+		arguments[index] = argument
+	}
+	environment := make(map[string]any, len(launch.Environment))
+	for name, value := range launch.Environment {
+		environment[name] = value
+	}
 	options := map[string]any{
-		"arguments":                     []any{},
-		"environmentVariables":          map[string]any{},
+		"arguments":                     arguments,
+		"environmentVariables":          environment,
 		"standardIOUsesPseudoterminals": true,
-		"startStopped":                  false,
-		"terminateExisting":             terminateExisting,
+		"startStopped":                  launch.StartStopped,
+		"terminateExisting":             launch.TerminateExisting,
 		"user":                          map[string]any{"shortName": "mobile"},
 		"platformSpecificOptions":       platformOptions,
 	}
-	if payloadURL != "" {
-		options["payloadURL"] = map[string]any{"relative": payloadURL}
+	if launch.PayloadURL != "" {
+		options["payloadURL"] = map[string]any{"relative": launch.PayloadURL}
+	}
+	// The one socket's identifier names all three streams, as Xcode does (go-ios 63c0d57,
+	// ios/appservice/appservice.go:93-98).
+	standardIO := map[string]any{}
+	if launch.Stdio != nil {
+		standardIO = map[string]any{"standardInput": launch.Stdio.ID, "standardOutput": launch.Stdio.ID, "standardError": launch.Stdio.ID}
 	}
 	input := map[string]any{
 		"applicationSpecifier": map[string]any{
-			"bundleIdentifier": map[string]any{"_0": bundleID},
+			"bundleIdentifier": map[string]any{"_0": launch.BundleID},
 		},
 		"options":               options,
-		"standardIOIdentifiers": map[string]any{},
+		"standardIOIdentifiers": standardIO,
 	}
 	var output map[string]any
 	// A launch repeated on a new connection ends with the same app in front.
@@ -166,13 +207,13 @@ func Launch(ctx context.Context, device *coredevice.Device, bundleID, payloadURL
 		output, err = coredevice.InvokeFeature(ctx, conn, uuid.NewString(), launchFeature, "", input)
 		// Relaunching an app whose previous process is still exiting fails with CoreDeviceError 10004, "The process
 		// identifier of the launched application could not be determined" (iPhone18,2, iOS 27.2 24B115).
-		if featureError, isFeatureError := errors.AsType[*coredevice.FeatureError](err); isFeatureError && terminateExisting && featureError.Code == errorCodeProcessUnknown {
+		if featureError, isFeatureError := errors.AsType[*coredevice.FeatureError](err); isFeatureError && launch.TerminateExisting && featureError.Code == errorCodeProcessUnknown {
 			output, err = coredevice.InvokeFeature(ctx, conn, uuid.NewString(), launchFeature, "", input)
 		}
 		return err
 	})
 	if err != nil {
-		return 0, E.Cause(err, "apps: launch ", bundleID)
+		return 0, E.Cause(err, "apps: launch ", launch.BundleID)
 	}
 	return launchedPID(output), nil
 }
@@ -240,15 +281,56 @@ func Processes(ctx context.Context, device *coredevice.Device) ([]Process, error
 // processIdentifier (idevice d32c818,
 // idevice/src/services/core_device/app_service.rs:343-359).
 func Kill(ctx context.Context, device *coredevice.Device, pid uint64) error {
-	_, err := device.Service(serviceName).Invoke(ctx, uuid.NewString(), signalFeature, "", map[string]any{
-		"process": map[string]any{"processIdentifier": int64(pid)},
-		"signal":  int64(syscall.SIGKILL),
-	})
+	err := Signal(ctx, device, pid, int(syscall.SIGKILL))
 	if featureError, isFeatureError := errors.AsType[*coredevice.FeatureError](err); isFeatureError && featureError.CausedBy("NSPOSIXErrorDomain", int64(syscall.ESRCH)) {
 		return nil
 	}
+	return err
+}
+
+// Signal sends a process a Unix signal by its Darwin number.
+func Signal(ctx context.Context, device *coredevice.Device, pid uint64, signal int) error {
+	_, err := device.Service(serviceName).Invoke(ctx, uuid.NewString(), signalFeature, "", map[string]any{
+		"process": map[string]any{"processIdentifier": int64(pid)},
+		"signal":  int64(signal),
+	})
 	if err != nil {
-		return E.Cause(err, "apps: kill process ", pid)
+		return E.Cause(err, "apps: send signal ", signal, " to process ", pid)
 	}
 	return nil
+}
+
+// Termination is how a process ended (monitorprocesstermination's status).
+type Termination struct {
+	ExitCode int
+	// Raw is the whole output the device answered, whose shape for a process a signal
+	// ended no source documents.
+	Raw map[string]any
+}
+
+// WaitTermination answers once a process has ended: the device holds its one reply until
+// then, and answers at once for a process that does not run (pymobiledevice3 eed1fde,
+// pymobiledevice3/remote/core_device/app_service.py:184-187). It uses a connection of its
+// own, which the wait would otherwise hold.
+func WaitTermination(ctx context.Context, device *coredevice.Device, pid uint64) (Termination, error) {
+	conn, err := device.DialXPC(ctx, serviceName)
+	if err != nil {
+		return Termination{}, E.Cause(err, "apps: wait for process ", pid)
+	}
+	defer conn.Close()
+	output, err := coredevice.InvokeFeature(ctx, conn, uuid.NewString(), terminationFeature, "", map[string]any{
+		"processToken": map[string]any{"processIdentifier": int64(pid)},
+	})
+	if err != nil {
+		return Termination{}, E.Cause(err, "apps: wait for process ", pid)
+	}
+	status, _ := output["status"].(map[string]any)
+	termination := Termination{Raw: output}
+	switch code := status["exitCode"].(type) {
+	case int64:
+		termination.ExitCode = int(code)
+	case uint64:
+		termination.ExitCode = int(code)
+	}
+	return termination, nil
 }
