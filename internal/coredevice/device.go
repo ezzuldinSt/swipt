@@ -3,8 +3,10 @@ package coredevice
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 
 	E "github.com/sagernet/sing/common/exceptions"
@@ -176,6 +178,11 @@ func (d *Device) TransportAddr() (local netip.AddrPort, remote netip.AddrPort) {
 
 func (d *Device) Info() DeviceInfo {
 	return d.info
+}
+
+// Services lists the names of the services the device offers, sorted.
+func (d *Device) Services() []string {
+	return slices.Sorted(maps.Keys(d.services))
 }
 
 func (d *Device) HasService(name string) bool {
