@@ -209,25 +209,54 @@ func (c *Client) ReadMemory(ctx context.Context, address uint64, length int) ([]
 	out := make([]byte, 0, length)
 	for len(out) < length {
 		// The `x` reply is binary, so a chunk fits debugserver's packets whatever it holds.
-		chunk := min(length-len(out), memoryChunk)
-		reply, err := c.conn.Request(ctx, "x"+strconv.FormatUint(address+uint64(len(out)), 16)+","+strconv.FormatInt(int64(chunk), 16))
+		// A long read asks for several chunks at once, so it waits for the device once for
+		// them all.
+		var requests []string
+		var chunks []int
+		for at := len(out); at < length && len(requests) < memoryBatch; at += memoryChunk {
+			chunk := min(length-at, memoryChunk)
+			requests = append(requests, "x"+strconv.FormatUint(address+uint64(at), 16)+","+strconv.FormatInt(int64(chunk), 16))
+			chunks = append(chunks, chunk)
+		}
+		var replies []string
+		var err error
+		if len(requests) == 1 || c.conn.acknowledged {
+			requests, chunks = requests[:1], chunks[:1]
+			var reply string
+			if reply, err = c.conn.Request(ctx, requests[0]); err == nil {
+				replies = []string{reply}
+			}
+		} else if replies, err = c.conn.Batch(ctx, requests); err == nil {
+			for index, reply := range replies {
+				if failure := replyError(requests[index], reply); failure != nil {
+					replies, err = replies[:index], failure
+					break
+				}
+			}
+		}
+		for index, reply := range replies {
+			out = append(out, reply...)
+			if len(reply) < chunks[index] {
+				return out, nil
+			}
+		}
 		if err != nil {
 			if len(out) > 0 {
 				return out, nil
 			}
 			return nil, err
 		}
-		out = append(out, reply...)
-		if len(reply) < chunk {
-			break
-		}
 	}
 	return out, nil
 }
 
-// memoryChunk is the most one memory read asks for, under debugserver's PacketSize of 0x20000
-// even when every byte is escaped.
-const memoryChunk = 0xf000
+const (
+	// memoryChunk is the most one memory read asks for, under debugserver's PacketSize of
+	// 0x20000 even when every byte is escaped.
+	memoryChunk = 0xf000
+	// memoryBatch is how many chunks a long read asks for at once.
+	memoryBatch = 8
+)
 
 // WriteMemory writes bytes at an address.
 func (c *Client) WriteMemory(ctx context.Context, address uint64, data []byte) error {
