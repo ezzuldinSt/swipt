@@ -88,6 +88,9 @@ func (s *Session) arrive(event debugserver.StopEvent) debugserver.StopEvent {
 	// The process ran: it may have loaded libraries since.
 	s.imagesChecked = false
 	s.cache.refused = false
+	if !s.cache.present {
+		s.cache.checked = false
+	}
 	if event.Kind != debugserver.StopStopped {
 		s.ended = true
 		return event
@@ -366,18 +369,22 @@ func (s *Session) prologueEnd(ctx context.Context, address uint64) uint64 {
 // record holds, or the link register for a function that has not set its frame up.
 func (s *Session) stepOut(ctx context.Context, thread uint64, registers debugserver.Registers, origin Frame) (debugserver.StopEvent, error) {
 	returnAddress := s.client.StripPointer(registers.LR)
+	// The caller's frame is above this one, so its stack pointer is greater. A function
+	// that has not set its frame up may not have moved the stack pointer yet, as one
+	// stopped at its first instruction: its caller's is then the same.
+	above := registers.SP
 	if s.frameReady(ctx, origin) {
 		data, err := s.client.ReadMemory(ctx, registers.FP, 16)
 		if err != nil || len(data) < 16 {
 			return debugserver.StopEvent{}, E.Cause(err, "read the frame at 0x", strconv.FormatUint(registers.FP, 16))
 		}
 		returnAddress = s.client.StripPointer(binary.LittleEndian.Uint64(data[8:]))
+		above = registers.SP + 1
 	}
 	if returnAddress == 0 {
 		return debugserver.StopEvent{}, E.New("the frame has no caller to return to")
 	}
-	// The caller's frame is above this one, so its stack pointer is greater.
-	event, err := s.runTo(ctx, thread, returnAddress, registers.SP+1)
+	event, err := s.runTo(ctx, thread, returnAddress, above)
 	if err != nil {
 		return event, err
 	}
@@ -403,6 +410,7 @@ func (s *Session) Detach(ctx context.Context) error {
 
 // Kill ends the process.
 func (s *Session) Kill(ctx context.Context) error {
+	s.closeCache()
 	if s.Ended() {
 		return s.client.Close()
 	}

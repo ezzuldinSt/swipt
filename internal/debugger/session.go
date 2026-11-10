@@ -33,6 +33,9 @@ type Session struct {
 	// is in none of them; tables are their symbols by load address.
 	images []debugserver.Image
 	tables map[uint64]*imageTable
+	// reading is the context of the call that uses a table now, which the table's reads of
+	// the process's memory run under.
+	reading context.Context
 	// imagesInfo is where the dynamic linker keeps its list of images in the process, and
 	// imagesKey the list's count and address when the images were read: a stop after which
 	// they differ has loaded or unloaded a library. imagesChecked tells that the list was
@@ -204,6 +207,9 @@ func (s *Session) mainImage(ctx context.Context) (*debugserver.Image, error) {
 // tableOf answers an image's symbols: those of the build on this computer with the image's
 // UUID when the store has it, else the ones in the process's memory, read as they are asked for.
 func (s *Session) tableOf(ctx context.Context, image *debugserver.Image) (*imageTable, error) {
+	// A table reads its names from the process as they are asked for, long after the call
+	// that made it has ended: it reads under the context of the call that uses it.
+	s.reading = ctx
 	if cached, found := s.tables[image.LoadAddress]; found {
 		return cached, cached.err
 	}
@@ -216,7 +222,7 @@ func (s *Session) tableOf(ctx context.Context, image *debugserver.Image) (*image
 		}
 	}
 	binary, err := symbols.OpenMemory(func(address uint64, length int) ([]byte, error) {
-		return s.client.ReadMemory(ctx, address, length)
+		return s.client.ReadMemory(s.reading, address, length)
 	}, image.LoadAddress)
 	if err == nil {
 		entry.table, err = symbols.NewTable(binary, false)

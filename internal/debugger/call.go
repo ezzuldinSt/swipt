@@ -54,6 +54,9 @@ type callState struct {
 	functions map[string]uint64
 	selectors map[string]uint64
 	classes   map[string]uint64
+	// depth counts the calls under way: what a call does to name where it stopped must not
+	// call into the process again.
+	depth int
 }
 
 // selector answers the Objective-C selector of a name.
@@ -135,6 +138,8 @@ func (s *Session) Call(ctx context.Context, thread, function uint64, arguments .
 	if len(arguments) > 8 {
 		return 0, E.New("a call takes at most 8 arguments")
 	}
+	s.calls.depth++
+	defer func() { s.calls.depth-- }()
 	trap, err := s.trap(ctx)
 	if err != nil {
 		return 0, err

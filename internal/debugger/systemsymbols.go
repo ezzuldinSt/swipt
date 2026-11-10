@@ -68,6 +68,9 @@ type cacheState struct {
 	// naming tells that a stack is being named for its reader, which is when the process
 	// may be called into to map the file.
 	naming bool
+	// looking tells that a name is being looked up: mapping the file calls into the
+	// process, and a call that fails names where it stopped, which must not look again.
+	looking bool
 }
 
 // SetSystemSymbols names the local symbols of the system's libraries, keeping what is read
@@ -84,6 +87,7 @@ func (s *Session) sharedCache(ctx context.Context) bool {
 	s.cache.checked = true
 	reply, err := s.client.Conn().Request(ctx, "jGetSharedCacheInfo:{}")
 	if err != nil {
+		// A process that has not started yet may tell none: it is asked again after it ran.
 		return false
 	}
 	var info struct {
@@ -110,14 +114,18 @@ func (s *Session) sharedCache(ctx context.Context) bool {
 // systemName names the local symbol of a shared cache library an address is in: address is
 // the address less the image's slide.
 func (s *Session) systemName(ctx context.Context, image *debugserver.Image, address uint64) (name string, start uint64, found bool) {
-	if s.cache.folder == "" || !s.sharedCache(ctx) {
+	if s.cache.folder == "" || s.cache.looking || !s.sharedCache(ctx) {
 		return "", 0, false
 	}
 	if image.LoadAddress < s.cache.base || image.LoadAddress-s.cache.base >= s.cache.size {
 		return "", 0, false
 	}
+	s.cache.looking = true
+	defer func() { s.cache.looking = false }()
+	// The file is mapped only for a stack shown to its reader, and never from within a
+	// call into the process, whose thread is not where it stopped.
 	var source symbols.CacheSource
-	if s.cache.naming && !s.cache.denied && !s.cache.refused {
+	if s.cache.naming && s.calls.depth == 0 && !s.cache.denied && !s.cache.refused {
 		source = func() (io.ReaderAt, error) { return s.cacheSymbolsFile(ctx) }
 	}
 	return s.cache.symbols.Lookup(source, image.LoadAddress-s.cache.base, address)
@@ -224,8 +232,8 @@ func (s *Session) mapCacheSymbols(ctx context.Context) error {
 	return nil
 }
 
-// releaseCache undoes the mapping in a stopped process before the session lets it go.
-func (s *Session) releaseCache(ctx context.Context) {
+// closeCache lets go of the files that keep the names on this computer.
+func (s *Session) closeCache() {
 	if s.cache.symbols != nil {
 		s.cache.symbols.Close()
 	}
@@ -233,6 +241,11 @@ func (s *Session) releaseCache(ctx context.Context) {
 		s.cache.local.Close()
 		s.cache.local = nil
 	}
+}
+
+// releaseCache undoes the mapping in a stopped process before the session lets it go.
+func (s *Session) releaseCache(ctx context.Context) {
+	s.closeCache()
 	if s.cache.mapping == 0 || s.Ended() || s.checkStopped() != nil {
 		return
 	}
