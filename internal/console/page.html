@@ -131,6 +131,7 @@
   let chosen = "";      // the run picked in the list; empty follows the newest
   let shown = "";       // the run whose events are in the view
   let next = 0;         // the sequence number to read on from
+  let seen = 0;         // the sequence number of the newest event shown
   let status = null;    // the shown run's status
   let follow = true;
   let filter = "";
@@ -229,46 +230,70 @@
     else if (stops) stack.textContent = stops;
   };
 
+  // apply shows an answer of the server: the runs, the shown run's new events and its state.
+  // Answers may overlap, the one a command asks for and the one that waits for events, so
+  // an event shown already is passed over.
+  const apply = (answer) => {
+    const listed = [""].concat(answer.runs.map((run) => run.id).reverse());
+    const options = [...runs.options].map((option) => option.value);
+    if (listed.join() !== options.join()) {
+      runs.replaceChildren(...listed.map((id) => {
+        const run = answer.runs.find((each) => each.id === id);
+        const option = document.createElement("option");
+        option.value = id;
+        option.textContent = run ? run.bundle + " [" + run.pid + "]" : "Newest run";
+        return option;
+      }));
+      runs.value = chosen;
+    }
+    if (!answer.run) return false;
+    const wasStopped = status && status.state === "stopped", hadDebugger = status && status.debugger;
+    if (answer.run.id !== shown) {
+      shown = answer.run.id;
+      seen = 0;
+      lines.replaceChildren();
+      element("result").textContent = "";
+      status = null;
+    }
+    if (answer.dropped && answer.next > next) append({ kind: "state", time: new Date().toISOString(), text: answer.dropped + " earlier events were dropped" });
+    let stops = "", added = 0;
+    for (const event of answer.events) {
+      if (event.sequence <= seen) continue;
+      seen = event.sequence;
+      append(event);
+      added++;
+      if (event.kind === "stop") stops = event.text;
+    }
+    while (lines.childElementCount > linesMost) lines.firstElementChild.remove();
+    next = Math.max(next, answer.next);
+    status = answer.run;
+    showStatus(stops);
+    if (follow && added) lines.scrollTop = lines.scrollHeight;
+    const stopped = status.state === "stopped";
+    if (stops || stopped !== wasStopped || status.debugger !== hadDebugger) { refreshBreakpoints(); refreshVariables(); }
+    if (stopped && !stops && !wasStopped) command("backtrace").then((text) => { if (text) element("stack").textContent = text; });
+    return true;
+  };
+
+  const stateOf = (wait) => base + "state?" + query + "&run=" + encodeURIComponent(chosen) + "&of=" + encodeURIComponent(shown) + "&since=" + next + "&wait=" + wait;
+
+  // refresh asks for the state at once: a command changes it without an event to tell so,
+  // as letting a stopped process run does.
+  const refresh = async () => {
+    try {
+      const response = await fetch(stateOf(0));
+      if (response.ok) apply(await response.json());
+    } catch (error) {
+      // The loop that follows the run tells of a server that is gone.
+    }
+  };
+
   const poll = async () => {
     for (;;) {
       try {
-        const response = await fetch(base + "state?" + query + "&run=" + encodeURIComponent(chosen) + "&of=" + encodeURIComponent(shown) + "&since=" + next + "&wait=20000");
+        const response = await fetch(stateOf(20000));
         if (!response.ok) throw new Error(await response.text());
-        const answer = await response.json();
-        const listed = [""].concat(answer.runs.map((run) => run.id).reverse());
-        const options = [...runs.options].map((option) => option.value);
-        if (listed.join() !== options.join()) {
-          runs.replaceChildren(...listed.map((id) => {
-            const run = answer.runs.find((each) => each.id === id);
-            const option = document.createElement("option");
-            option.value = id;
-            option.textContent = run ? run.bundle + " [" + run.pid + "]" : "Newest run";
-            return option;
-          }));
-          runs.value = chosen;
-        }
-        if (!answer.run) { await new Promise((resolve) => setTimeout(resolve, 1000)); continue; }
-        const wasStopped = status && status.state === "stopped", hadDebugger = status && status.debugger;
-        if (answer.run.id !== shown) {
-          shown = answer.run.id;
-          lines.replaceChildren();
-          element("result").textContent = "";
-          status = null;
-        }
-        if (answer.dropped) append({ kind: "state", time: new Date().toISOString(), text: answer.dropped + " earlier events were dropped" });
-        let stops = "";
-        for (const event of answer.events) {
-          append(event);
-          if (event.kind === "stop") stops = event.text;
-        }
-        while (lines.childElementCount > linesMost) lines.firstElementChild.remove();
-        next = answer.next;
-        status = answer.run;
-        showStatus(stops);
-        if (follow && answer.events.length) lines.scrollTop = lines.scrollHeight;
-        const stopped = status.state === "stopped";
-        if (stops || stopped !== wasStopped || status.debugger !== hadDebugger) { refreshBreakpoints(); refreshVariables(); }
-        if (stopped && !stops && !wasStopped) command("backtrace").then((text) => { if (text) element("stack").textContent = text; });
+        if (!apply(await response.json())) await new Promise((resolve) => setTimeout(resolve, 1000));
       } catch (error) {
         say("The console lost the server: " + String(error.message || error), true);
         await new Promise((resolve) => setTimeout(resolve, 2000));
@@ -280,6 +305,7 @@
     say("");
     const text = await command(name, argument);
     if (text && text !== "running") element("stack").textContent = text;
+    refresh();
   };
   element("continue").onclick = act("continue");
   element("pause").onclick = act("pause");
@@ -291,12 +317,13 @@
     say(name === "start" ? "Launching…" : "Attaching…");
     const text = await command(name, bundle, { debug: element("debug").checked });
     if (text !== null) { say(text.split("\n").pop()); chosen = ""; runs.value = ""; }
+    refresh();
   };
   element("start").onclick = begin("start");
   element("attach").onclick = begin("attach");
   element("bundle").onkeydown = (event) => { if (event.key === "Enter") element("start").click(); };
 
-  runs.onchange = () => { chosen = runs.value; shown = ""; next = 0; lines.replaceChildren(); };
+  runs.onchange = () => { chosen = runs.value; shown = ""; next = 0; seen = 0; lines.replaceChildren(); refresh(); };
 
   const addBreakpoint = async () => {
     const field = element("breakpoint");
