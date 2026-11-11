@@ -25,6 +25,9 @@ type knownDevice struct {
 	Name      string    `json:"name,omitempty"`
 	Address   string    `json:"address,omitempty"`
 	Connected time.Time `json:"connected"`
+	// Scanned is when the network the device answered in was last asked for it
+	// address by address (scanNear), which is done seldom.
+	Scanned time.Time `json:"scanned,omitzero"`
 }
 
 func (d knownDevice) address() netip.Addr {
@@ -82,8 +85,8 @@ func (k *knownDevices) find(udid string) (knownDevice, bool) {
 	return knownDevice{}, false
 }
 
-// remember records a device reached now, keeping the name and address known
-// before where it brings none.
+// remember records a device reached now, keeping what was known before of
+// what it brings none of.
 func (k *knownDevices) remember(device knownDevice) error {
 	if k == nil || k.path == "" || device.UDID == "" {
 		return nil
@@ -99,6 +102,12 @@ func (k *knownDevices) remember(device knownDevice) error {
 		}
 		if device.Address == "" {
 			device.Address = previous.Address
+		}
+		if device.Connected.IsZero() {
+			device.Connected = previous.Connected
+		}
+		if device.Scanned.IsZero() {
+			device.Scanned = previous.Scanned
 		}
 		devices[index] = device
 	} else {

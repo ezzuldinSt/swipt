@@ -50,8 +50,11 @@ var directKeepAlive = net.KeepAliveConfig{Enable: true, Idle: 5 * time.Second, I
 // 2.7-4.8 s (iPhone18,2, iOS 27.0.1 24A446 on Wi-Fi). It falls back to the
 // relay when that fails, and moves to a new address when usbmuxd lists one.
 // While usbmuxd does not list the device, whose pair record it still reads,
-// it is reached at the address it answered at last and the one Bonjour finds
-// for it, which also serve the next start.
+// it is reached at the address it answered at last, the ones Bonjour finds
+// for it, and the ones that answer lockdown in the network it was in, which
+// the pair record tells from another device's; the address reached also
+// serves the next start. A device connected by USB has the address usbmuxd
+// lists for it on the network remembered, for when the cable is out.
 type router struct {
 	udid   string
 	name   string
@@ -65,13 +68,16 @@ type router struct {
 	open       func(ctx context.Context, options coredevice.LockdownOptions) (*coredevice.Device, error)
 	dialDirect func(ctx context.Context, address netip.AddrPort) (net.Conn, error)
 	dialRelay  func(id uint64) lockdown.Dialer
-	lookup     func(ctx context.Context, mac string) (netip.Addr, error)
+	lookup     func(ctx context.Context, mac string) ([]netip.Addr, bool, error)
+	scan       func(ctx context.Context, last netip.Addr) []netip.Addr
 	now        func() time.Time
 
 	access   sync.Mutex
 	address  netip.Addr
 	failed   netip.Addr
 	failedAt time.Time
+	// scannedAt is when the network the device was in was last asked for it.
+	scannedAt time.Time
 }
 
 // dialLogger is where dialDirect reports a connection it could not tune.
@@ -92,6 +98,7 @@ func newRouter(udid, name string, relay bool, known *knownDevices, logger log.Co
 		dialDirect: dialDirect,
 		dialRelay:  dialer,
 		lookup:     lookupBonjour,
+		scan:       scanNear,
 		now:        time.Now,
 	}
 	if device, found := known.find(udid); found {
@@ -127,17 +134,28 @@ func readPairRecord(ctx context.Context, udid string) (*lockdown.PairRecord, err
 }
 
 func (r *router) find(ctx context.Context) (usbmuxd.Device, error) {
+	found, _, err := r.findBoth(ctx)
+	return found, err
+}
+
+// findBoth answers the device as usbmuxd lists it, by USB when it lists it
+// both ways, and the address it lists for it on the network, if any.
+func (r *router) findBoth(ctx context.Context) (found usbmuxd.Device, network netip.Addr, err error) {
 	devices, err := r.list(ctx)
 	if err != nil {
-		return usbmuxd.Device{}, err
+		return usbmuxd.Device{}, netip.Addr{}, err
 	}
-	return common.Find(preferUSB(devices), func(it usbmuxd.Device) bool { return it.UDID == r.udid }), nil
+	found = common.Find(preferUSB(devices), func(it usbmuxd.Device) bool { return it.UDID == r.udid })
+	network = common.Find(devices, func(it usbmuxd.Device) bool {
+		return it.UDID == r.udid && it.Connection != connectionUSB && it.Address.IsValid()
+	}).Address
+	return found, network, nil
 }
 
 var errNotConnected = E.New("the device is not connected to ", thisComputer)
 
 func (r *router) connect(ctx context.Context) (*coredevice.Device, error) {
-	found, err := r.find(ctx)
+	found, network, err := r.findBoth(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -153,7 +171,7 @@ func (r *router) connect(ctx context.Context) (*coredevice.Device, error) {
 		return nil, err
 	}
 	// Bonjour is asked alongside the address known, for an unlisted device.
-	var bonjour func() (netip.Addr, error)
+	var bonjour func() ([]netip.Addr, error)
 	if !listed {
 		bonjour = r.lookupAhead(ctx, record.WiFiMACAddress)
 	}
@@ -181,18 +199,36 @@ func (r *router) connect(ctx context.Context) (*coredevice.Device, error) {
 		return nil, ctx.Err()
 	}
 	if bonjour != nil {
-		address, err := bonjour()
-		switch {
-		case err != nil:
+		addresses, err := bonjour()
+		if err != nil {
 			failures = append(failures, E.Cause(err, "find the device by Bonjour"))
-		case !tried[address]:
-			r.logger.Info("Bonjour found the device at ", address)
+		}
+		for _, address := range addresses {
+			if tried[address] {
+				continue
+			}
+			r.logger.Info("Bonjour found a device at ", address)
 			if connected := direct(address); connected != nil {
 				return connected, nil
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
 			}
 		}
 	}
 	if !listed {
+		for _, address := range r.scanNear(ctx) {
+			if tried[address] {
+				continue
+			}
+			r.logger.Info("a device answers lockdown at ", address, ", in the network the device was in")
+			if connected := direct(address); connected != nil {
+				return connected, nil
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+		}
 		failures = append([]error{E.New(errNotConnected, ", and usbmuxd does not list it")}, failures...)
 		return nil, &device.Error{Problem: device.ProblemNoTunnel, Err: E.Errors(failures...)}
 	}
@@ -202,23 +238,52 @@ func (r *router) connect(ctx context.Context) (*coredevice.Device, error) {
 	r.logger.Debug("connecting through ", found.Connection, " as usbmuxd device ", found.ID)
 	connected, err := r.open(ctx, coredevice.LockdownOptions{Record: record, Dial: r.dialRelay(found.ID), Logger: r.logger, Bulk: r.bulk})
 	if err == nil {
-		r.remember(knownDevice{UDID: r.udid, Name: r.name, Connected: r.now()})
+		known := knownDevice{UDID: r.udid, Name: r.name, Connected: r.now()}
+		// Connected by USB, the device is listed on the network too when it is on
+		// one: that address is where it answers once the cable is out, whether
+		// usbmuxd goes on listing it or not.
+		if found.Connection == connectionUSB && network.IsValid() {
+			known.Address = network.String()
+			r.access.Lock()
+			r.address = network
+			r.access.Unlock()
+		}
+		r.remember(known)
 	}
 	return connected, err
 }
 
-func (r *router) lookupAhead(ctx context.Context, mac string) func() (netip.Addr, error) {
+func (r *router) lookupAhead(ctx context.Context, mac string) func() ([]netip.Addr, error) {
 	done := make(chan struct{})
-	var address netip.Addr
+	var addresses []netip.Addr
 	var err error
 	go func() {
 		defer close(done)
-		address, err = r.lookup(ctx, mac)
+		addresses, _, err = r.lookup(ctx, mac)
 	}()
-	return func() (netip.Addr, error) {
+	return func() ([]netip.Addr, error) {
 		<-done
-		return address, err
+		return addresses, err
 	}
+}
+
+// scanNear asks the network the device answered in last who listens for
+// lockdown (scanNear), at most every scanEvery.
+func (r *router) scanNear(ctx context.Context) []netip.Addr {
+	if r.scan == nil {
+		return nil
+	}
+	r.access.Lock()
+	last := r.address
+	due := last.IsValid() && (r.scannedAt.IsZero() || r.now().Sub(r.scannedAt) >= scanEvery)
+	if due {
+		r.scannedAt = r.now()
+	}
+	r.access.Unlock()
+	if !due {
+		return nil
+	}
+	return r.scan(ctx, last)
 }
 
 func (r *router) reached(address netip.Addr) {
