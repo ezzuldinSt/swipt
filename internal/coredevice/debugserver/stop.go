@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"strconv"
 	"strings"
+	"time"
 
 	E "github.com/sagernet/sing/common/exceptions"
 )
@@ -139,6 +140,17 @@ func (e StopEvent) Reason() StopReason {
 		}
 	}
 	return ReasonException
+}
+
+// SignalNumber is the Unix signal the stop is for, 0 for a stop that is for none.
+func (e StopEvent) SignalNumber() int {
+	if e.Reason() != ReasonSignal {
+		return 0
+	}
+	if e.Exception == ExcSoftware && len(e.ExceptionData) > 1 {
+		return int(e.ExceptionData[1])
+	}
+	return e.Signal
 }
 
 // Text describes the stop in a line, as a debugger's status does.
@@ -286,6 +298,8 @@ func (c *Client) Resume(packet string, output func(data []byte)) (StopEvent, err
 	if err := conn.Send(packet); err != nil {
 		return StopEvent{}, E.Cause(err, "debugserver: resume")
 	}
+	c.resuming.Store(true)
+	defer c.resuming.Store(false)
 	for {
 		reply, err := conn.Receive()
 		if err != nil {
@@ -312,6 +326,17 @@ func (c *Client) Continue(output func(data []byte)) (StopEvent, error) {
 	return c.Resume("vCont;c", output)
 }
 
+// ContinueWithSignal resumes every thread and delivers a signal to the thread that stopped
+// for it: a plain continue would keep the signal from the process (vCont's `C` action,
+// GDB's remote protocol, "Packets").
+func (c *Client) ContinueWithSignal(thread uint64, signal int, output func(data []byte)) (StopEvent, error) {
+	number := strconv.FormatUint(uint64(signal), 16)
+	if len(number) < 2 {
+		number = "0" + number
+	}
+	return c.Resume("vCont;C"+number+":"+strconv.FormatUint(thread, 16)+";c", output)
+}
+
 // StepThread runs one instruction of a thread while the others stay stopped.
 func (c *Client) StepThread(thread uint64, output func(data []byte)) (StopEvent, error) {
 	return c.Resume("vCont;s:"+strconv.FormatUint(thread, 16), output)
@@ -322,7 +347,18 @@ func (c *Client) ContinueThread(thread uint64, output func(data []byte)) (StopEv
 	return c.Resume("vCont;c:"+strconv.FormatUint(thread, 16), output)
 }
 
-// Interrupt stops the running process; the Resume under way answers the stop.
+// interruptPolls is how often, 5 ms apart, Interrupt looks for the resume it is to stop.
+const interruptPolls = 400
+
+// Interrupt stops the running process; the Resume under way answers the stop. A resume
+// that another goroutine is about to send is waited for: an interrupt that reached
+// debugserver before it would find a stopped process and go unheard.
 func (c *Client) Interrupt() error {
-	return c.conn.Interrupt()
+	for range interruptPolls {
+		if c.resuming.Load() {
+			return c.conn.Interrupt()
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return E.New("debugserver: the process is not running, so it is not interrupted")
 }

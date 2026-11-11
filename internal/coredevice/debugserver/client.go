@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	E "github.com/sagernet/sing/common/exceptions"
 )
@@ -18,6 +19,8 @@ type Client struct {
 	// addressMask clears the bits of a pointer above the addressing bits, where arm64e keeps
 	// its pointer authentication code.
 	addressMask uint64
+	// resuming tells that the packet which resumes the process is sent and its stop awaited.
+	resuming atomic.Bool
 }
 
 // HostInfo is what qHostInfo tells of the device.
