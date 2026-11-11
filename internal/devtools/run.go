@@ -101,6 +101,9 @@ type Run struct {
 	device  *coredevice.Device
 	release func()
 	once    sync.Once
+	// outputDone is closed when the process's output has been read to its end; nil for a
+	// run that does not have the process's streams.
+	outputDone chan struct{}
 
 	access sync.Mutex
 	ended  bool
@@ -174,9 +177,12 @@ func (m *Manager) Start(ctx context.Context, options StartOptions) (*Run, error)
 		m.forget(run)
 		return nil, err
 	}
+	// The process starts stopped whoever lets it go: its end is asked for before it runs,
+	// since the device tells no status of a process that has ended already, as one that
+	// exits at once would have.
 	pid, err := apps.LaunchWith(ctx, run.device, apps.LaunchOptions{
 		BundleID: options.Bundle, Arguments: options.Arguments, Environment: options.Environment,
-		TerminateExisting: true, StartStopped: options.Debug || options.suspended, Stdio: stdio,
+		TerminateExisting: true, StartStopped: true, Stdio: stdio,
 	})
 	if err != nil {
 		stdio.Close()
@@ -186,20 +192,30 @@ func (m *Manager) Start(ctx context.Context, options StartOptions) (*Run, error)
 	}
 	run.PID = pid
 	run.log.add(KindState, "launched "+options.Bundle+" as process "+strconv.FormatUint(pid, 10), nil)
+	monitor, _ := apps.MonitorTermination(run.ctx, run.device, pid)
+	run.outputDone = make(chan struct{})
 	go run.readOutput(stdio)
 	if least != nil {
 		go run.streamLog(*least, options.SystemLog)
 	}
-	if options.Debug {
+	switch {
+	case options.Debug:
 		if err = run.startDebugger(ctx, true, options.Breakpoints); err != nil {
 			// Without its debugger the process would stay stopped at its first instruction.
 			_ = apps.Kill(context.WithoutCancel(ctx), run.device, pid)
 			run.log.add(KindState, "the debugger did not attach: "+err.Error(), nil)
-			go run.waitEnd()
+			go run.waitEnd(monitor)
 			return run, E.Cause(err, "attach the debugger to ", options.Bundle)
 		}
+	case options.suspended:
+	default:
+		if err = apps.Resume(ctx, run.device, pid); err != nil {
+			_ = apps.Kill(context.WithoutCancel(ctx), run.device, pid)
+			go run.waitEnd(monitor)
+			return run, E.Cause(err, "let ", options.Bundle, " run")
+		}
 	}
-	go run.waitEnd()
+	go run.waitEnd(monitor)
 	return run, nil
 }
 
@@ -270,6 +286,7 @@ func (m *Manager) Close() {
 // readOutput turns what the process prints into events until the device closes the stream,
 // which it does when the process ends.
 func (r *Run) readOutput(stdio *apps.Stdio) {
+	defer close(r.outputDone)
 	defer stdio.Close()
 	stop := context.AfterFunc(r.ctx, func() { stdio.Close() })
 	defer stop()
@@ -391,8 +408,14 @@ func (r *Run) streamLog(least ostrace.Level, system bool) {
 }
 
 // waitEnd waits for the process to end, then looks for its crash report.
-func (r *Run) waitEnd() {
-	termination, err := apps.WaitTermination(r.ctx, r.device, r.PID)
+func (r *Run) waitEnd(monitor *apps.TerminationMonitor) {
+	var termination apps.Termination
+	var err error
+	if monitor != nil {
+		termination, err = monitor.Wait(r.ctx)
+	} else {
+		termination, err = apps.WaitTermination(r.ctx, r.device, r.PID)
+	}
 	if r.ctx.Err() != nil {
 		return
 	}
@@ -400,8 +423,19 @@ func (r *Run) waitEnd() {
 	if err != nil {
 		outcome = "ended (" + err.Error() + ")"
 	}
+	// The last lines the process wrote are on their way still when its end is told: they
+	// come first, as they were written first.
+	if r.outputDone != nil {
+		select {
+		case <-r.outputDone:
+		case <-time.After(outputTail):
+		}
+	}
 	r.finish(outcome)
 }
+
+// outputTail is how long the end of a process waits for the end of its output.
+const outputTail = 700 * time.Millisecond
 
 // finish marks the run ended once, lets the last output and log entries arrive, and looks
 // for the crash report of its process.
@@ -424,16 +458,17 @@ func (r *Run) finish(outcome string) {
 	}()
 }
 
-// crashWait is how long after a process ended its crash report is looked for: the device
-// writes it a moment after.
-const crashWait = 8 * time.Second
+// crashWaits are the pauses between the looks for the crash report of a process that has
+// ended. The device writes it a moment after, and much later for an app that crashed many
+// times of late: 2 s at first and up to 25 s after a dozen crashes (iPhone18,2, iOS 27.0.1).
+// A process that did not crash is looked for as long, so the looks thin out.
+var crashWaits = []time.Duration{time.Second, time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 14 * time.Second}
 
 // findCrash looks for the crash report of the run's process, and adds its summary.
 func (r *Run) findCrash() bool {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.ctx), crashWait+10*time.Second)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.ctx), time.Minute)
 	defer cancel()
-	deadline := time.Now().Add(crashWait)
-	for {
+	for attempt := 0; ; attempt++ {
 		reports, err := r.manager.host.CrashReports(ctx)
 		if err == nil {
 			for _, report := range reports {
@@ -444,13 +479,13 @@ func (r *Run) findCrash() bool {
 				return true
 			}
 		}
-		if time.Now().After(deadline) {
+		if attempt == len(crashWaits) {
 			return false
 		}
 		select {
 		case <-ctx.Done():
 			return false
-		case <-time.After(time.Second):
+		case <-time.After(crashWaits[attempt]):
 		}
 	}
 }
@@ -502,7 +537,7 @@ func (r *Run) Status() Status {
 		status.State = "ended"
 	case debug != nil:
 		status.Debugger = true
-		if !debug.isRunning() {
+		if debug.isHeld() {
 			status.State = "stopped"
 		}
 	}
