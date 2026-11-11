@@ -308,29 +308,82 @@ type Termination struct {
 	Raw map[string]any
 }
 
-// WaitTermination answers once a process has ended: the device holds its one reply until
-// then, and answers at once for a process that does not run (pymobiledevice3 eed1fde,
-// pymobiledevice3/remote/core_device/app_service.py:184-187). It uses a connection of its
-// own, which the wait would otherwise hold.
-func WaitTermination(ctx context.Context, device *coredevice.Device, pid uint64) (Termination, error) {
+// TerminationMonitor waits for a process's end on a connection of its own, which the wait
+// would otherwise hold.
+type TerminationMonitor struct {
+	conn *xpc.Conn
+	pid  uint64
+}
+
+// MonitorTermination asks the device to tell when a process has ended, and returns once
+// the request is sent. The device holds its one reply until the process ends, and answers
+// at once, with a status of 0, for a process that does not run (pymobiledevice3 eed1fde,
+// pymobiledevice3/remote/core_device/app_service.py:184-187): a process that may end at
+// once is therefore launched stopped, monitored, and resumed with Resume, or its status is
+// lost (seen for an app that exits 0.1 s after its launch, iPhone18,2, iOS 27.0.1).
+func MonitorTermination(ctx context.Context, device *coredevice.Device, pid uint64) (*TerminationMonitor, error) {
 	conn, err := device.DialXPC(ctx, serviceName)
 	if err != nil {
-		return Termination{}, E.Cause(err, "apps: wait for process ", pid)
+		return nil, E.Cause(err, "apps: wait for process ", pid)
 	}
-	defer conn.Close()
-	output, err := coredevice.InvokeFeature(ctx, conn, uuid.NewString(), terminationFeature, "", map[string]any{
+	err = conn.SendContext(ctx, coredevice.FeatureRequest(uuid.NewString(), terminationFeature, "", map[string]any{
 		"processToken": map[string]any{"processIdentifier": int64(pid)},
-	})
+	}), true)
 	if err != nil {
-		return Termination{}, E.Cause(err, "apps: wait for process ", pid)
+		conn.Close()
+		return nil, E.Cause(err, "apps: wait for process ", pid)
 	}
-	status, _ := output["status"].(map[string]any)
-	termination := Termination{Raw: output}
-	switch code := status["exitCode"].(type) {
-	case int64:
-		termination.ExitCode = int(code)
-	case uint64:
-		termination.ExitCode = int(code)
+	return &TerminationMonitor{conn: conn, pid: pid}, nil
+}
+
+// Wait answers once the process has ended.
+func (m *TerminationMonitor) Wait(ctx context.Context) (Termination, error) {
+	defer m.conn.Close()
+	for {
+		message, err := m.conn.ReceiveMessage(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				err = context.Cause(ctx)
+			}
+			return Termination{}, E.Cause(err, "apps: wait for process ", m.pid)
+		}
+		if len(message.Body) == 0 {
+			continue
+		}
+		output, err := coredevice.FeatureOutput(terminationFeature, message.Body)
+		if err != nil {
+			return Termination{}, E.Cause(err, "apps: wait for process ", m.pid)
+		}
+		status, _ := output["status"].(map[string]any)
+		termination := Termination{Raw: output}
+		switch code := status["exitCode"].(type) {
+		case int64:
+			termination.ExitCode = int(code)
+		case uint64:
+			termination.ExitCode = int(code)
+		}
+		return termination, nil
 	}
-	return termination, nil
+}
+
+// Close gives the wait up.
+func (m *TerminationMonitor) Close() error {
+	return m.conn.Close()
+}
+
+// WaitTermination answers once a process has ended (MonitorTermination).
+func WaitTermination(ctx context.Context, device *coredevice.Device, pid uint64) (Termination, error) {
+	monitor, err := MonitorTermination(ctx, device, pid)
+	if err != nil {
+		return Termination{}, err
+	}
+	return monitor.Wait(ctx)
+}
+
+// signalContinue is SIGCONT.
+const signalContinue = 19
+
+// Resume lets a process launched stopped go on (LaunchOptions.StartStopped).
+func Resume(ctx context.Context, device *coredevice.Device, pid uint64) error {
+	return Signal(ctx, device, pid, signalContinue)
 }
