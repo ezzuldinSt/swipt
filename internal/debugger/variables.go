@@ -144,6 +144,9 @@ func (s *Session) Variables(ctx context.Context, thread debugserver.Thread, fram
 	if frameIndex < 0 {
 		return nil, E.New("a frame's number is not negative")
 	}
+	if err := s.checkStopped(); err != nil {
+		return nil, err
+	}
 	// The frame after the one asked for tells whether the innermost function has its own
 	// frame record yet.
 	frames := s.Backtrace(ctx, thread, frameIndex+2)

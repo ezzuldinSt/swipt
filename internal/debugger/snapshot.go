@@ -77,6 +77,9 @@ func (s *Session) SnapshotOf(ctx context.Context, threadIndex, frames int, other
 }
 
 func (s *Session) snapshot(ctx context.Context, threadIndex, frames int, others bool) (*Snapshot, error) {
+	if s.Unresponsive() {
+		return nil, ErrUnresponsive
+	}
 	// A stack shown to its reader is worth mapping the system's symbols for.
 	s.cache.naming = true
 	defer func() { s.cache.naming = false }()

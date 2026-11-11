@@ -10,11 +10,19 @@ import (
 	"github.com/swipt-automation/swipt/internal/coredevice/debugserver"
 )
 
-const (
+// The waits of a call into the process, which a test shortens.
+var (
+	// interruptWait is how long the process may take to stop when a call asks it to. A
+	// process the system has suspended, as it does an app in the background or on a locked
+	// device, does not stop until it runs again.
+	interruptWait = 5 * time.Second
 	// callTimeout is how long a function called in the process may run, and callAlone how
 	// long its thread runs alone before the others run too.
 	callTimeout = 10 * time.Second
 	callAlone   = 1500 * time.Millisecond
+)
+
+const (
 	// redZone is the stack below the stack pointer a function may use without moving it
 	// (the arm64 ABI on Apple platforms), which a call made on a stopped thread leaves alone.
 	redZone = 128
@@ -185,15 +193,53 @@ func (s *Session) Call(ctx context.Context, thread, function uint64, arguments .
 	// The thread runs alone first, so the rest of the process stays as it stopped. A
 	// function that waits for a lock another thread holds does not finish that way: after a
 	// moment every thread runs, as LLDB does (ThreadPlanCallFunction with a timeout).
+	// stopNow asks the process to stop and waits for it. A process that does not stop is
+	// left with the call in flight: the session answers nothing more until it does, when
+	// the thread's registers are put back.
+	stopNow := func(done chan outcome) (outcome, bool) {
+		_ = s.client.Interrupt()
+		wait := time.NewTimer(interruptWait)
+		defer wait.Stop()
+		select {
+		case result := <-done:
+			return result, true
+		case <-wait.C:
+		}
+		recovered := make(chan struct{})
+		s.access.Lock()
+		s.recovering = recovered
+		s.access.Unlock()
+		go func() {
+			result := <-done
+			switch {
+			case result.err != nil:
+				s.access.Lock()
+				s.ended = true
+				s.access.Unlock()
+			case result.event.Kind != debugserver.StopStopped:
+				s.arrive(result.event)
+			default:
+				_ = restore()
+			}
+			s.access.Lock()
+			s.recovering = nil
+			s.access.Unlock()
+			close(recovered)
+		}()
+		return outcome{}, false
+	}
 	var result outcome
+	var stopped bool
 	timedOut := false
 	done := run(true)
 	alone := time.NewTimer(callAlone)
+	defer alone.Stop()
 	select {
 	case result = <-done:
 	case <-alone.C:
-		_ = s.client.Interrupt()
-		result = <-done
+		if result, stopped = stopNow(done); !stopped {
+			return 0, ErrUnresponsive
+		}
 		if result.err == nil && !arrived(result.event) && result.event.Kind == debugserver.StopStopped && result.event.Reason() == debugserver.ReasonSignal {
 			for {
 				done = run(false)
@@ -205,8 +251,9 @@ func (s *Session) Call(ctx context.Context, thread, function uint64, arguments .
 					timedOut = true
 				}
 				if timedOut {
-					_ = s.client.Interrupt()
-					result = <-done
+					if result, stopped = stopNow(done); !stopped {
+						return 0, ErrUnresponsive
+					}
 					break
 				}
 				// Another thread reaching a breakpoint meanwhile is stepped past it and the
@@ -226,10 +273,10 @@ func (s *Session) Call(ctx context.Context, thread, function uint64, arguments .
 		}
 	case <-ctx.Done():
 		timedOut = true
-		_ = s.client.Interrupt()
-		result = <-done
+		if result, stopped = stopNow(done); !stopped {
+			return 0, ErrUnresponsive
+		}
 	}
-	alone.Stop()
 	if result.err != nil {
 		return 0, result.err
 	}
@@ -369,11 +416,19 @@ func (s *Session) FunctionAddress(ctx context.Context, thread uint64, name strin
 	return address, nil
 }
 
+// lowestObject is the lowest address an object can be at: a 64-bit process maps nothing in
+// its first four gigabytes, and an object kept in its pointer has the pointer's top bit set.
+const lowestObject = 1 << 32
+
 // Describe answers an Objective-C object's debug description, as a debugger's `po` does:
-// the object's debugDescription, read as UTF-8.
+// the object's debugDescription, read as UTF-8. A value that can be no object, as the
+// number or the truth value a message returns, is written as the number it is.
 func (s *Session) Describe(ctx context.Context, thread, object uint64) (string, error) {
 	if object == 0 {
 		return "nil", nil
+	}
+	if object < lowestObject {
+		return strconv.FormatUint(object, 10) + " (0x" + strconv.FormatUint(object, 16) + "), a number: no object is at that address", nil
 	}
 	send, err := s.FunctionAddress(ctx, thread, "objc_msgSend")
 	if err != nil {

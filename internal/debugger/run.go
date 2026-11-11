@@ -14,6 +14,11 @@ import (
 // ErrEnded is answered for a process that has exited or was let go.
 var ErrEnded = E.New("the process has ended")
 
+// ErrUnresponsive is answered while the process does not stop for the debugger: a call into
+// it was under way when the system suspended it, as it does an app in the background or on
+// a locked device. The debugger has it back, as it was before the call, once it runs again.
+var ErrUnresponsive = E.New("the process does not answer the debugger: the system has suspended it, as it does an app in the background or on a locked device; the debugger has it back as soon as it runs again")
+
 // insertSite puts a breakpoint at an address, counting the ones that share it.
 func (s *Session) insertSite(ctx context.Context, address uint64) error {
 	if s.sites[address] == 0 {
@@ -115,7 +120,35 @@ func (s *Session) checkStopped() error {
 	if s.ended {
 		return ErrEnded
 	}
+	if s.recovering != nil {
+		return ErrUnresponsive
+	}
 	return nil
+}
+
+// Unresponsive tells whether the process does not stop for the debugger, a call into it
+// being in flight (ErrUnresponsive).
+func (s *Session) Unresponsive() bool {
+	s.access.Lock()
+	defer s.access.Unlock()
+	return s.recovering != nil
+}
+
+// Recover waits until the process answers the debugger again; it returns at once when it
+// does already.
+func (s *Session) Recover(ctx context.Context) error {
+	s.access.Lock()
+	recovering := s.recovering
+	s.access.Unlock()
+	if recovering == nil {
+		return nil
+	}
+	select {
+	case <-recovering:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // Continue resumes the process until it stops again or ends. Interrupt, from another
@@ -131,11 +164,22 @@ func (s *Session) Continue(ctx context.Context) (debugserver.StopEvent, error) {
 	}
 	s.setInterrupted(false)
 	event, err := s.client.Continue(s.Output)
+	// A signal that only tells the process something is handed to it and the process goes
+	// on: stopping for each would freeze an app whenever the system continues it.
+	for err == nil && event.Kind == debugserver.StopStopped && passedSignals[event.SignalNumber()] && event.Thread != 0 {
+		event, err = s.client.ContinueWithSignal(event.Thread, event.SignalNumber(), s.Output)
+	}
 	if err != nil {
 		return debugserver.StopEvent{}, err
 	}
 	return s.arrive(event), nil
 }
+
+// passedSignals are the signals a process gets without the debugger stopping it: the ones
+// LLDB neither stops for nor tells of on Darwin (lldb/source/Plugins/Process/Utility/
+// MacOSXSignals.cpp): SIGPIPE, SIGALRM, SIGURG, SIGCONT, SIGCHLD, SIGIO, SIGVTALRM, SIGPROF
+// and SIGWINCH.
+var passedSignals = map[int]bool{13: true, 14: true, 16: true, 19: true, 20: true, 23: true, 26: true, 27: true, 28: true}
 
 func (s *Session) setInterrupted(value bool) {
 	s.access.Lock()
@@ -397,6 +441,10 @@ func (s *Session) Detach(ctx context.Context) error {
 		s.releaseCache(ctx)
 		return s.client.Close()
 	}
+	// A process with a call in flight would go on from the middle of it.
+	if s.Unresponsive() {
+		return ErrUnresponsive
+	}
 	s.releaseCache(ctx)
 	for address := range s.sites {
 		_ = s.client.RemoveBreakpoint(ctx, address)
@@ -413,6 +461,10 @@ func (s *Session) Kill(ctx context.Context) error {
 	s.closeCache()
 	if s.Ended() {
 		return s.client.Close()
+	}
+	// debugserver takes no request while the process does not stop for it.
+	if s.Unresponsive() {
+		return ErrUnresponsive
 	}
 	err := s.client.Kill(ctx)
 	s.access.Lock()
