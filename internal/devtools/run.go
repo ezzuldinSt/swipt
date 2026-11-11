@@ -427,7 +427,7 @@ func (r *Run) waitEnd(monitor *apps.TerminationMonitor) {
 	}
 	r.access.Lock()
 	if r.stopping {
-		outcome = "was ended"
+		outcome = "ended by request"
 	}
 	r.access.Unlock()
 	// The last lines the process wrote are on their way still when its end is told: they
@@ -553,12 +553,18 @@ func (r *Run) Status() Status {
 
 // Text writes the status in a line.
 func (s Status) Text() string {
-	text := "run " + s.ID + ": " + s.Bundle + " [" + strconv.FormatUint(s.PID, 10) + "] " + s.State
-	if s.Debugger {
-		text += " under the debugger"
-	}
-	if s.Outcome != "" {
-		text += ", " + s.Outcome
+	text := "run " + s.ID + ": " + s.Bundle + " [" + strconv.FormatUint(s.PID, 10) + "] "
+	if s.State == "ended" && s.Outcome != "" {
+		// How it ended says that it ended.
+		text += s.Outcome
+	} else {
+		text += s.State
+		if s.Debugger {
+			text += " under the debugger"
+		}
+		if s.Outcome != "" {
+			text += ", " + s.Outcome
+		}
 	}
 	if s.Crash != "" {
 		text += ", crash report " + s.Crash
@@ -585,14 +591,14 @@ func (r *Run) Stop(ctx context.Context) error {
 	r.access.Unlock()
 	if r.debug != nil {
 		if err := r.debugKill(ctx); err == nil {
-			r.finish("was ended")
+			r.finish("ended by request")
 			return nil
 		}
 	}
 	if err := apps.Kill(ctx, r.device, r.PID); err != nil {
 		return err
 	}
-	r.finish("was ended")
+	r.finish("ended by request")
 	return nil
 }
 

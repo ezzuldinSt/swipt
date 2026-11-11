@@ -219,7 +219,7 @@
     const stopped = status && status.state === "stopped", running = status && status.state === "running";
     const debugged = status && status.debugger;
     badge.className = status ? status.state : "";
-    badge.textContent = !status ? "no run" : status.bundle + " [" + status.pid + "] " + status.state + (status.outcome ? ", " + status.outcome : "");
+    badge.textContent = !status ? "no run" : status.bundle + " [" + status.pid + "] " + (status.state === "ended" && status.outcome ? status.outcome : status.state);
     element("continue").disabled = !stopped;
     element("pause").disabled = !(running && debugged);
     for (const button of document.querySelectorAll("[data-step]")) button.disabled = !stopped;
