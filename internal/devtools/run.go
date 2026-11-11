@@ -104,6 +104,8 @@ type Run struct {
 	// outputDone is closed when the process's output has been read to its end; nil for a
 	// run that does not have the process's streams.
 	outputDone chan struct{}
+	// stopping tells that Stop is ending the process.
+	stopping bool
 
 	access sync.Mutex
 	ended  bool
@@ -423,6 +425,11 @@ func (r *Run) waitEnd(monitor *apps.TerminationMonitor) {
 	if err != nil {
 		outcome = "ended (" + err.Error() + ")"
 	}
+	r.access.Lock()
+	if r.stopping {
+		outcome = "was ended"
+	}
+	r.access.Unlock()
 	// The last lines the process wrote are on their way still when its end is told: they
 	// come first, as they were written first.
 	if r.outputDone != nil {
@@ -571,6 +578,11 @@ func (r *Run) Stop(ctx context.Context) error {
 	if r.Ended() {
 		return nil
 	}
+	// The device tells the process's end as soon as it is ended, with a status of its own:
+	// the run tells that it was ended.
+	r.access.Lock()
+	r.stopping = true
+	r.access.Unlock()
 	if r.debug != nil {
 		if err := r.debugKill(ctx); err == nil {
 			r.finish("was ended")
