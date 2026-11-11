@@ -25,6 +25,8 @@ type debugState struct {
 	stopped  chan struct{}
 	snapshot *debugger.Snapshot
 	ended    bool
+	// quiet tells that the pause under way is a command's own, which is no event of the run.
+	quiet bool
 }
 
 func (d *debugState) isRunning() bool {
@@ -147,13 +149,27 @@ func (r *Run) resume(debug *debugState, run func() (debugserver.StopEvent, error
 			debug.state.Unlock()
 			r.finish(event.Text())
 		default:
-			r.noteStop(context.WithoutCancel(r.ctx), debug)
+			debug.state.Lock()
+			quiet := debug.quiet
+			debug.state.Unlock()
+			// The pause a command makes to do its work is not told; a stop the process
+			// came to by itself at that moment, at a breakpoint or a fault, is.
+			if !quiet || !interruptStop(debug.session) {
+				r.noteStop(context.WithoutCancel(r.ctx), debug)
+			}
 		}
 		debug.state.Lock()
 		debug.running = false
 		debug.state.Unlock()
 		close(stopped)
 	}()
+}
+
+// interruptStop tells whether the process is stopped because it was asked to pause, not at
+// a breakpoint or a fault it reached as the pause was asked for.
+func interruptStop(session *debugger.Session) bool {
+	stop := session.LastStop()
+	return session.Interrupted() && stop.Kind == debugserver.StopStopped && stop.Reason() == debugserver.ReasonSignal
 }
 
 // noteStop describes the stop the process is at and adds it to the events.
@@ -203,11 +219,20 @@ func (d *debugState) waitStopped(ctx context.Context, wait time.Duration) bool {
 	return false
 }
 
-// pauseLocked stops the process when it runs; it answers whether it was running.
-func (r *Run) pauseLocked(ctx context.Context, debug *debugState) (wasRunning bool, err error) {
+// pauseLocked stops the process when it runs; it answers whether it was running. quiet
+// keeps the pause out of the run's events, for a command that pauses to do its work.
+func (r *Run) pauseLocked(ctx context.Context, debug *debugState, quiet bool) (wasRunning bool, err error) {
 	if !debug.isRunning() {
 		return false, nil
 	}
+	debug.state.Lock()
+	debug.quiet = quiet
+	debug.state.Unlock()
+	defer func() {
+		debug.state.Lock()
+		debug.quiet = false
+		debug.state.Unlock()
+	}()
 	if err = debug.session.Interrupt(); err != nil {
 		return true, err
 	}
@@ -232,12 +257,15 @@ func (r *Run) whileStopped(ctx context.Context, command func(session *debugger.S
 	}
 	debug.command.Lock()
 	defer debug.command.Unlock()
-	wasRunning, err := r.pauseLocked(ctx, debug)
+	wasRunning, err := r.pauseLocked(ctx, debug, true)
 	if err != nil {
 		return err
 	}
+	// A process that stopped by itself as it was paused, at a breakpoint or a fault, stays
+	// stopped after the command: only the command's own pause is undone.
+	paused := wasRunning && interruptStop(debug.session)
 	err = command(debug.session, r.commandThread(ctx, debug))
-	if wasRunning && !debug.session.Ended() {
+	if paused && !debug.session.Ended() {
 		r.resume(debug, func() (debugserver.StopEvent, error) { return debug.session.Continue(r.ctx) })
 	}
 	return err
@@ -273,7 +301,7 @@ func (r *Run) Pause(ctx context.Context) (*debugger.Snapshot, error) {
 	}
 	debug.command.Lock()
 	defer debug.command.Unlock()
-	if _, err = r.pauseLocked(ctx, debug); err != nil {
+	if _, err = r.pauseLocked(ctx, debug, false); err != nil {
 		return nil, err
 	}
 	return r.currentSnapshot(ctx, debug)
@@ -472,7 +500,7 @@ func (r *Run) Detach(ctx context.Context) error {
 	}
 	debug.command.Lock()
 	defer debug.command.Unlock()
-	if _, err = r.pauseLocked(ctx, debug); err != nil {
+	if _, err = r.pauseLocked(ctx, debug, true); err != nil {
 		return err
 	}
 	err = debug.session.Detach(ctx)
@@ -494,7 +522,7 @@ func (r *Run) debugKill(ctx context.Context) error {
 	}
 	debug.command.Lock()
 	defer debug.command.Unlock()
-	if _, err = r.pauseLocked(ctx, debug); err != nil {
+	if _, err = r.pauseLocked(ctx, debug, true); err != nil {
 		return err
 	}
 	err = debug.session.Kill(ctx)
