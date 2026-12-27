@@ -209,6 +209,11 @@ func (c *shotCache) release() {
 		c.previous.Release()
 		c.previous = nil
 	}
+	// Nothing watches the screen now, so nothing can prove a PNG current: a screenshot asked
+	// for meanwhile takes a fresh one at once, where it waited for a frame that could not come.
+	c.access.Lock()
+	c.watching = false
+	c.access.Unlock()
 }
 
 // startLocked starts a background capture once the screen stood still long enough, with no

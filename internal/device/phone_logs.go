@@ -2,6 +2,7 @@ package device
 
 import (
 	"context"
+	"errors"
 	"strings"
 
 	E "github.com/sagernet/sing/common/exceptions"
@@ -88,6 +89,11 @@ func (c *conn) streamLogs(ctx context.Context, filter LogFilter, emit func(ostra
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
+			}
+			// A record that cannot be read was taken off the stream whole: the next one
+			// follows it, and one odd record must not end the log.
+			if _, unreadable := errors.AsType[*ostrace.ParseError](err); unreadable {
+				continue
 			}
 			return E.Cause(err, "read the log stream")
 		}

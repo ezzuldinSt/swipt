@@ -31,7 +31,10 @@ func (h *Host) OpenWeb(id string) (*WebSession, error) {
 	if err != nil {
 		return nil, err
 	}
-	e := &engine{host: h, swiplet: swiplet, caches: h.cacheDirectory(id), blobs: make(map[string][]byte), resources: make(map[string]*resource)}
+	e := &engine{
+		host: h, swiplet: swiplet, caches: h.cacheDirectory(id), blobs: make(map[string][]byte),
+		resources: make(map[string]*resource), interrupts: make(map[string]func(error)),
+	}
 	e.ctx, e.cancel = context.WithCancelCause(h.ctx)
 	return &WebSession{engine: e, operations: make(map[string]context.CancelFunc)}, nil
 }
@@ -52,7 +55,7 @@ func (s *WebSession) Start(id, name, encoded string, done func(value any, err er
 	s.operations[id] = cancel
 	s.access.Unlock()
 	go func() {
-		value, err := run(ctx, &operation{engine: s.engine, name: name, args: args})
+		value, err := guarded(run, ctx, &operation{engine: s.engine, name: name, args: args})
 		s.access.Lock()
 		delete(s.operations, id)
 		s.access.Unlock()

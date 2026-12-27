@@ -15,6 +15,7 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/swipt-automation/swipt/api"
 	"github.com/swipt-automation/swipt/internal/device"
+	"github.com/swipt-automation/swipt/internal/jsc"
 	"github.com/swipt-automation/swipt/internal/log"
 )
 
@@ -94,6 +95,10 @@ func New(options Options) *Host {
 	logFactory := options.LogFactory
 	if logFactory == nil {
 		logFactory = log.NewFactory(log.Options{})
+	}
+	faults := logFactory.Logger()
+	jsc.OnFault = func(fault *jsc.Fault) {
+		faults.Error("a call made for a script panicked: ", fault.Value, "\n", string(fault.Stack))
 	}
 	if options.Caches == "" {
 		options.Caches = filepath.Join(os.TempDir(), "Swiplets")

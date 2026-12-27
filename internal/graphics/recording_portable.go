@@ -424,17 +424,29 @@ func (s *recordingSession) stop(ctx context.Context) (*videoModel, error) {
 		s.finishing.Wait()
 		close(finished)
 	}()
+	complete := func() (*videoModel, error) {
+		s.tracking.Wait()
+		s.drain()
+		s.trackerAccess.Lock()
+		s.tracker.Finish()
+		s.trackerAccess.Unlock()
+		return s.save(events)
+	}
 	select {
 	case <-finished:
+		return complete()
 	case <-ctx.Done():
+		// The recording cannot be stopped a second time, so it is finished without the
+		// caller: left here, its last frame was never let go, and its movies had no metadata
+		// beside them to be opened with.
+		go func() {
+			<-finished
+			if _, err := complete(); err != nil && s.report != nil {
+				s.report(named(err).Message)
+			}
+		}()
 		return nil, &raster.Error{Name: raster.NameAbort, Message: "the operation was aborted"}
 	}
-	s.tracking.Wait()
-	s.drain()
-	s.trackerAccess.Lock()
-	s.tracker.Finish()
-	s.trackerAccess.Unlock()
-	return s.save(events)
 }
 
 // abandon stops a recording that its handle let go of without stopping it, and reports when

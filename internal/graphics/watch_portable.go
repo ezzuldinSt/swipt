@@ -158,6 +158,10 @@ func (p *screenPlane) changes(before, after *image.Gray, skip []bool) []spot {
 	if before.Rect != after.Rect || before.Rect.Dx() != p.width || before.Rect.Dy() != p.height {
 		return []spot{{frame: device.Rect{X: p.area[0], Y: p.area[1], Width: p.area[2], Height: p.area[3]}, pixels: p.width * p.height}}
 	}
+	// A mask of another size, one kept from before the screen turned, marks nothing here.
+	if len(skip) != p.width*p.height {
+		skip = nil
+	}
 	columns, rows := (p.width+p.cell-1)/p.cell, (p.height+p.cell-1)/p.cell
 	counts := make([]int, columns*rows)
 	total := 0

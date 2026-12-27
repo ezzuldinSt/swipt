@@ -56,27 +56,57 @@ const frame = (
   };
 };
 
+// A line of a stack as JavaScriptCore writes it, `name@file:line:column`, and
+// as QuickJS does, `    at name (file:line:column)` or `    at file:line:column`.
+// Only the first was read, so on the engines that run QuickJS no error told
+// where in the script it was thrown.
+const stackLine = (
+  text: string,
+): [name: string, url: string, line: number, column: number] | undefined => {
+  const core = /^(.*?)@(.+):(\d+):(\d+)$/.exec(text);
+  if (core !== null) {
+    return [core[1], core[2], Number(core[3]), Number(core[4])];
+  }
+  const quick = /^\s*at (?:(.*?) \((.+):(\d+):(\d+)\)|(.+):(\d+):(\d+))$/.exec(
+    text,
+  );
+  if (quick === null) {
+    return undefined;
+  }
+  const name = quick[1] ?? "";
+  return [
+    name === "<anonymous>" || name === "<eval>" ? "" : name,
+    quick[2] ?? quick[5],
+    Number(quick[3] ?? quick[6]),
+    Number(quick[4] ?? quick[7]),
+  ];
+};
+
 export const framesOf = (
-  error: Error & { line?: number; column?: number; sourceURL?: string },
+  error: Error & {
+    line?: number;
+    column?: number;
+    sourceURL?: string;
+    fileName?: string;
+    lineNumber?: number;
+    columnNumber?: number;
+  },
 ): Frame[] => {
   const frames: Frame[] = [];
   for (const text of String(error.stack ?? "").split("\n")) {
-    const match = /^(.*?)@(.+):(\d+):(\d+)$/.exec(text);
-    if (match?.[1] === hoist) {
+    const match = stackLine(text);
+    if (match?.[0] === hoist) {
       return [];
     }
-    const found =
-      match && frame(match[1], match[2], Number(match[3]), Number(match[4]));
+    const found = match && frame(...match);
     if (found) {
       frames.push(found);
     }
   }
-  if (
-    frames.length === 0 &&
-    error.sourceURL !== undefined &&
-    (error.line ?? 0) > 0
-  ) {
-    const found = frame("", error.sourceURL, error.line!, error.column ?? 1);
+  const url = error.sourceURL ?? error.fileName;
+  const line = error.line ?? error.lineNumber ?? 0;
+  if (frames.length === 0 && url !== undefined && line > 0) {
+    const found = frame("", url, line, error.column ?? error.columnNumber ?? 1);
     if (found) {
       frames.push(found);
     }

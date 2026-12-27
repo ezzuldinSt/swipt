@@ -29,6 +29,9 @@ const encoder = new TextEncoder();
 const OPEN = 1;
 const CLOSED = 2;
 
+// The schemes fetch serves.
+const served = /^(?:https?|data|blob):/;
+
 export const eventSourceInit = dictionary<Web.EventSourceInit>({
   withCredentials: { convert: boolean, fallback: false },
 });
@@ -137,21 +140,32 @@ export const EventSource = defineInterface(
           String.fromCharCode(...encoder.encode(this.#lastEventId)),
         ]);
       }
+      // A request that cannot be made at all, as to an address of a scheme
+      // nothing serves, is not one to try again every few seconds.
+      let request: ReturnType<typeof requestOf>;
+      try {
+        if (!served.test(this.#url)) {
+          throw new TypeError("nothing serves the address");
+        }
+        request = requestOf(
+          this.#url,
+          {
+            headers,
+            cache: "no-store",
+            credentials: this.#withCredentials ? "include" : "same-origin",
+            signal: controller.signal,
+          },
+          "EventSource",
+        );
+      } catch {
+        // Not before the script had its turn to listen for it.
+        await Promise.resolve();
+        this.#fail();
+        return;
+      }
       let response: Response;
       try {
-        response = await sendWith(
-          requestOf(
-            this.#url,
-            {
-              headers,
-              cache: "no-store",
-              credentials: this.#withCredentials ? "include" : "same-origin",
-              signal: controller.signal,
-            },
-            "EventSource",
-          ),
-          this.#connection,
-        );
+        response = await sendWith(request, this.#connection);
       } catch {
         if (!controller.signal.aborted) {
           this.#reconnect();

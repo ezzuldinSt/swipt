@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -100,10 +101,26 @@ func cleanName(name string) (string, error) {
 	if cleaned == "." || cleaned == "" {
 		return ".", nil
 	}
-	if !fs.ValidPath(cleaned) {
+	// A path is written with slashes. On Windows a backslash separates too, so "..\\x" would
+	// pass as one name here and leave the directory wherever the path is joined to it rather
+	// than opened under its root, as the SQLite calls do.
+	local := filepath.FromSlash(cleaned)
+	if filepath.ToSlash(local) != cleaned {
+		return "", E.Cause1(ErrInvalid, E.New("the path ", strconv.Quote(name), " has a backslash"))
+	}
+	if !fs.ValidPath(cleaned) || !filepath.IsLocal(local) {
 		return "", E.Cause1(ErrInvalid, E.New("the path ", strconv.Quote(name), " leaves the directory"))
 	}
-	return filepath.FromSlash(cleaned), nil
+	return local, nil
+}
+
+// holdsName tells whether target is name or lies under it, as the file system sees names:
+// without regard to case where it has none.
+func holdsName(name, target string) bool {
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" || runtime.GOOS == "ios" {
+		name, target = strings.ToLower(name), strings.ToLower(target)
+	}
+	return target == name || strings.HasPrefix(target, name+string(filepath.Separator))
 }
 
 func FileNotFound(where, name string) error {
@@ -300,6 +317,10 @@ func (r *fileRoot) copyTo(name string, store fileStore, target string) error {
 	if r.root == nil {
 		return FileNotFound(r.where, name)
 	}
+	// A directory copied into itself would be walked into what the copy just made, without end.
+	if destination.root != nil && r.root.Name() == destination.root.Name() && (name == "." || holdsName(name, target)) {
+		return E.Cause1(ErrInvalid, E.New("cannot copy ", strconv.Quote(filepath.ToSlash(name)), " into itself in ", r.where))
+	}
 	return fs.WalkDir(r.root.FS(), filepath.ToSlash(name), func(current string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return r.error(current, err)
@@ -317,15 +338,17 @@ func (r *fileRoot) copyTo(name string, store fileStore, target string) error {
 			return r.error(current, err)
 		}
 		defer in.Close()
-		if err = destination.root.MkdirAll(filepath.Dir(to), 0o755); err != nil {
-			return destination.error(filepath.Dir(to), err)
-		}
-		out, err := destination.root.Create(to)
+		// Written beside the target and moved over it, so that a copy cut short leaves no half
+		// a file there, and one whose target is its own source does not empty what it reads.
+		out, err := destination.create(to)
 		if err != nil {
-			return destination.error(to, err)
+			return err
 		}
-		_, err = io.Copy(out, in)
-		return E.Errors(err, out.Close())
+		if _, err = io.Copy(out, in); err != nil {
+			_ = out.Finish(err)
+			return err
+		}
+		return out.Finish(nil)
 	})
 }
 

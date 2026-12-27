@@ -5,6 +5,12 @@ export type Color =
   `#${string}` | readonly [red: number, green: number, blue: number];
 export type ImageFormat = "png" | "jpeg" | "heic";
 
+/** A numbered outline annotate draws. */
+export interface ImageMark {
+  readonly frame: Rect;
+  readonly id: number;
+}
+
 export interface TemplateMatch {
   readonly frame: Rect;
   readonly center: Point;
@@ -92,6 +98,11 @@ export interface RasterImage {
     readonly height?: number;
   }): RasterImage;
   rotate(degrees: number): RasterImage;
+  /**
+   * A copy with numbered outlines drawn over it: each mark's frame, in the image's space, and
+   * its number in a tag at a corner of it. At most 400 marks. Not on the macOS engine yet.
+   */
+  annotate(marks: readonly ImageMark[]): RasterImage;
   grayscale(): RasterImage;
   threshold(level?: number | "otsu"): RasterImage;
   mask(color: Color, options?: { readonly tolerance?: number }): RasterImage;

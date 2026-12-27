@@ -254,6 +254,10 @@ func (p *Phone) ScrollIntoView(ctx context.Context, ref string) (Scrolled, error
 	if node.Shown() && clearOf(frame, area) {
 		return Scrolled{Detail: name + " is already clear of the bars"}, nil
 	}
+	// The drags are an action as the scrollToVisible job is: no tree read while the content
+	// moves may be kept, or served to the read that ends this.
+	acting := c.tree.act()
+	defer acting()
 	s := &axSession{phone: p, conn: c, geometry: geometry}
 	var steps []string
 	acted := false
@@ -282,6 +286,11 @@ func (p *Phone) ScrollIntoView(ctx context.Context, ref string) (Scrolled, error
 			break
 		}
 		from, to := dragAcross(area, dx, dy)
+		// Too little of the scroll view is clear to drag across: a finger put down and
+		// lifted in one place would tap what lies there.
+		if from == to {
+			break
+		}
 		fingers, err := DragPath(from, to, dragTime(from, to), 0)
 		if err != nil {
 			return Scrolled{}, err
@@ -309,6 +318,8 @@ func (p *Phone) ScrollIntoView(ctx context.Context, ref string) (Scrolled, error
 	}
 	p.connection.trace(started, "scrollIntoView", result.Detail, time.Since(started))
 	if result.Moved {
+		// The action ends here, so that this read is a new one and is kept.
+		acting()
 		if _, _, err = p.read(ctx, c, SnapshotOptions{Depth: node.model.read.Depth, Within: node.model.read.Within}); err != nil {
 			return result, err
 		}
@@ -455,6 +466,8 @@ func (p *Phone) ScrollPage(ctx context.Context, ref, direction string) (Paged, e
 			c.front.acted()
 		}
 	}()
+	// The drag that follows the action is part of it: no tree read between them is kept.
+	defer c.tree.act()()
 	err = c.ax.do(ctx, true, scroll.model.generation, func(ctx context.Context, client *accessibility.RemoteClient) error {
 		s.client = client
 		return s.perform(ctx, scroll, action)
@@ -503,8 +516,9 @@ func (p *Phone) pageMoved(ctx context.Context, c *conn, references []*PhoneNode,
 		resting := last != nil && slices.EqualFunc(now, last, func(a, b *Rect) bool {
 			return a == nil && b == nil || a != nil && b != nil && nearRect(*a, *b)
 		})
+		// A reference that was already gone before the scroll has not moved by staying gone.
 		moved := !slices.EqualFunc(now, before, func(a, b *Rect) bool {
-			return a != nil && b != nil && nearRect(*a, *b)
+			return a == nil && b == nil || a != nil && b != nil && nearRect(*a, *b)
 		})
 		if elapsed := time.Since(started); resting && (moved || elapsed >= scrollStart) || elapsed >= scrollSettle {
 			return moved, nil

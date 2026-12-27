@@ -10,6 +10,7 @@ export const drag = outside;
 export const pinch = outside;
 export const touch = outside;
 export const pressKey = outside;
+export const type = outside;
 export const pressHome = outside;
 export const openAppSwitcher = outside;
 export const pressPower = outside;

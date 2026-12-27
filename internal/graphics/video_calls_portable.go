@@ -71,7 +71,7 @@ func (g *Graphics) callRecord(ctx context.Context, env environment, _ *prepared,
 		return nil, err
 	}
 	env.engine.addRecording(session)
-	return map[string]int64{"recording": env.engine.keep(session)}, nil
+	return map[string]int64{"recording": env.Keep(session)}, nil
 }
 
 func (g *Graphics) callRecordingStop(ctx context.Context, env environment, it *prepared, _ raster.Arguments) (any, error) {
@@ -86,7 +86,7 @@ func (g *Graphics) callRecordingStop(ctx context.Context, env environment, it *p
 	if err != nil {
 		return nil, err
 	}
-	return map[string]int64{"video": env.engine.keep(model)}, nil
+	return map[string]int64{"video": env.Keep(model)}, nil
 }
 
 func (g *Graphics) callVideoOpen(ctx context.Context, env environment, _ *prepared, arguments raster.Arguments) (any, error) {
@@ -106,7 +106,7 @@ func (g *Graphics) callVideoOpen(ctx context.Context, env environment, _ *prepar
 	if err != nil {
 		return nil, err
 	}
-	return map[string]int64{"video": env.engine.keep(model)}, nil
+	return map[string]int64{"video": env.Keep(model)}, nil
 }
 
 func videoOf(it *prepared) (*videoModel, error) {
@@ -133,7 +133,7 @@ func (g *Graphics) callVideoGrid(ctx context.Context, env environment, it *prepa
 	if err != nil {
 		return nil, err
 	}
-	return raster.ImageResult{Image: env.engine.keep(grid)}, nil
+	return raster.ImageResult{Image: env.Keep(grid)}, nil
 }
 
 func (g *Graphics) callVideoDiff(ctx context.Context, _ environment, it *prepared, arguments raster.Arguments) (any, error) {
@@ -169,7 +169,7 @@ func (g *Graphics) callVideoFind(ctx context.Context, env environment, it *prepa
 			return err == nil, err
 		}
 		found = hit
-		result = &videoMatch{ScreenMatch: hit.Match(env.engine.keep(frame)), Time: raster.Rounded(time)}
+		result = &videoMatch{ScreenMatch: hit.Match(env.Keep(frame)), Time: raster.Rounded(time)}
 		return false, nil
 	})
 	if err != nil {
@@ -225,6 +225,9 @@ func exportVideo(ctx context.Context, model *videoModel, arguments raster.Argume
 	if len(times) == 0 {
 		return &raster.Error{Name: raster.NameRange, Message: "graphics: the range has no frames"}
 	}
+	// The file has one size, the first frame's: a frame of another, as after the device was
+	// turned, is fitted into it. A GIF had it reach past its edges, and a movie cut it off.
+	var canvas image.Point
 	frame := func(time float64) (*image.NRGBA, error) {
 		node := model.nodeAt(time)
 		if hasRegion {
@@ -239,11 +242,21 @@ func exportVideo(ctx context.Context, model *videoModel, arguments raster.Argume
 		if !gif {
 			width, height = width&^1, height&^1
 		}
-		pixels, err := node.Resize(width, height).Pixels(ctx)
+		if canvas == (image.Point{}) {
+			canvas = image.Pt(width, height)
+		}
+		fitted := fitInto(width, height, canvas)
+		pixels, err := node.Resize(fitted.Dx(), fitted.Dy()).Pixels(ctx)
 		if err != nil {
 			return nil, err
 		}
-		return colorPixels(pixels), nil
+		if fitted.Size() == canvas {
+			return colorPixels(pixels), nil
+		}
+		framed := image.NewNRGBA(image.Rectangle{Max: canvas})
+		draw.Draw(framed, framed.Rect, image.Black, image.Point{}, draw.Src)
+		draw.Draw(framed, fitted, pixels, pixels.Bounds().Min, draw.Over)
+		return framed, nil
 	}
 	var err error
 	if gif {
@@ -255,6 +268,18 @@ func exportVideo(ctx context.Context, model *videoModel, arguments raster.Argume
 		os.Remove(target)
 	}
 	return err
+}
+
+// fitInto places a picture of a size into a canvas: as it is when it is of that size, else
+// scaled to fit whole and centred.
+func fitInto(width, height int, canvas image.Point) image.Rectangle {
+	if width == canvas.X && height == canvas.Y {
+		return image.Rectangle{Max: canvas}
+	}
+	scale := min(float64(canvas.X)/float64(width), float64(canvas.Y)/float64(height))
+	size := image.Pt(min(max(int(math.Round(float64(width)*scale)), 1), canvas.X), min(max(int(math.Round(float64(height)*scale)), 1), canvas.Y))
+	corner := image.Pt((canvas.X-size.X)/2, (canvas.Y-size.Y)/2)
+	return image.Rectangle{Min: corner, Max: corner.Add(size)}
 }
 
 func colorPixels(pixels image.Image) *image.NRGBA {

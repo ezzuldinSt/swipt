@@ -84,6 +84,13 @@ const custom = (value: object): boolean => {
     prototype !== null &&
     prototype !== Object.prototype &&
     !Array.isArray(value) &&
+    // These print in forms of their own, with their limits: an array of typed
+    // arrays printed as lines of every number otherwise.
+    !ArrayBuffer.isView(value) &&
+    !(value instanceof ArrayBuffer) &&
+    !(value instanceof Error) &&
+    !(value instanceof Date) &&
+    !(value instanceof RegExp) &&
     viewsOf(value).length === 0 &&
     typeof (value as { toString?: unknown }).toString === "function" &&
     (value as { toString: unknown }).toString !== Object.prototype.toString
@@ -213,9 +220,20 @@ export const inspect = (value: unknown, ancestors: unknown[] = []): string => {
           (key) => !fields?.some(([name]) => name === key),
         )
       : [];
+  // A getter that throws is shown as that, as the fields of an interface are:
+  // it made the whole value, and with it a script that had finished, fail.
   const entries = [
     ...(fields ?? []),
-    ...own.map((key) => [key, record[key]] as const),
+    ...own.map((key) => {
+      try {
+        return [key, record[key]] as const;
+      } catch (error) {
+        return [
+          key,
+          `<threw ${String((error as Error)?.message ?? error)}>`,
+        ] as const;
+      }
+    }),
   ];
   const name =
     prototype &&

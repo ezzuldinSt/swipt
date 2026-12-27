@@ -180,6 +180,10 @@ func (c *sqliteConn) busy(stmt sqliteStmt) bool {
 	return lib.Xsqlite3_stmt_busy(c.tls, stmt) != 0
 }
 
+func (c *sqliteConn) readOnly(stmt sqliteStmt) bool {
+	return lib.Xsqlite3_stmt_readonly(c.tls, stmt) != 0
+}
+
 func (c *sqliteConn) step(stmt sqliteStmt) (bool, error) {
 	switch code := lib.Xsqlite3_step(c.tls, stmt); code {
 	case lib.SQLITE_ROW:

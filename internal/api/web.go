@@ -201,9 +201,14 @@ func (w *base64ResponseWriter) Flush() {
 }
 
 func (s *Server) serveWebSocket(writer http.ResponseWriter, request *http.Request) {
+	// Where a token protects the listener, a page of any site that has the token may connect.
+	// Where none does, only a page this server served itself, or a client that is no browser
+	// and sends no Origin: a socket is exempt from the browser's same-origin rule, so any site
+	// open on this computer could otherwise run scripts on the device.
+	credential, _ := request.Context().Value(credentialKey{}).(*Credential)
 	conn, err := websocket.Accept(writer, request, &websocket.AcceptOptions{
 		Subprotocols:       []string{webSocketSubprotocol},
-		InsecureSkipVerify: true,
+		InsecureSkipVerify: credential != nil,
 	})
 	if err != nil {
 		s.options.Logger.Debug("accept a websocket: ", err)

@@ -7,6 +7,9 @@ interface Pending {
   reject(error: unknown): void;
   signal?: AbortSignal;
   release(): void;
+  // quiet keeps a rejection of the call's own promise from being reported as
+  // unhandled.
+  quiet(): void;
   site: Error;
 }
 
@@ -33,7 +36,7 @@ export function invoke<T>(
 ): Promise<T> {
   const { signal } = options;
   const site = new Error();
-  return new Promise<T>((resolve, reject) => {
+  const call: Promise<T> = new Promise<T>((resolve, reject) => {
     if (signal?.aborted) {
       reject(signal.reason);
       return;
@@ -48,10 +51,14 @@ export function invoke<T>(
       reject,
       signal,
       release,
+      quiet: () => {
+        call.catch(() => {});
+      },
       site,
     });
     native.start(id, name, JSON.stringify(args));
   });
+  return call;
 }
 
 export const sleep = (ms: number, options: CallOptions = {}): Promise<void> => {
@@ -90,6 +97,27 @@ export function settle(id: string): void {
     error.stack = entry.site.stack;
     entry.reject(error);
   }
+}
+
+// The message of the error a call is rejected with when its script ended
+// before its answer; the host knows it too, to keep it out of the log.
+const abandoned = "the script that made this call ended before its answer";
+
+// drop rejects a call the host gave up as its script ended. Nothing of that
+// script awaits it any more, but a chain later scripts stand behind may: a
+// database connection runs its calls one after another, and a call that never
+// settled held every later one of the session.
+export function drop(id: string): void {
+  const entry = pending.get(id);
+  if (entry === undefined) {
+    return;
+  }
+  pending.delete(id);
+  entry.release();
+  entry.quiet();
+  const error = errorFrom({ name: "AbortError", message: abandoned });
+  error.stack = entry.site.stack;
+  entry.reject(error);
 }
 
 export function stream<T>(

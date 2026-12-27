@@ -111,6 +111,8 @@ func (p *Platform) SetAPI(options *APIOptions) error {
 		if tailnetNode != nil {
 			listener, err := tailnetNode.Listen(tailnetPort)
 			if err != nil {
+				// Not kept as the node that is listened on, so that the next call tries again.
+				state.tailnetNode = nil
 				return err
 			}
 			state.tailnet = listener

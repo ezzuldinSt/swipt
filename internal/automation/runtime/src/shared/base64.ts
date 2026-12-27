@@ -38,5 +38,6 @@ export const decodeBase64 = (text: string): Uint8Array => {
       out[written++] = (buffer >> bits) & 255;
     }
   }
-  return out.subarray(0, written);
+  // A copy of its own length, so that its buffer holds the bytes and no more.
+  return out.slice(0, written);
 };

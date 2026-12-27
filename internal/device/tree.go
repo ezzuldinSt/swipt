@@ -181,6 +181,26 @@ func (t *treeCache) store(key string, model *PhoneModel, mark treeMark, began ti
 	if previous, found := t.entries[key]; found && previous.began.After(began) {
 		return
 	}
+	// A tree is served only while its mark is the current one, and the mark's counters only
+	// rise: what has another mark, or is older than treeLife, is never served again, and a
+	// read under each new key (a find's selector, a snapshot's element) would keep its whole
+	// tree until the device went.
+	now := t.mark()
+	for other, entry := range t.entries {
+		if entry.mark != now || time.Since(entry.began) >= treeLife {
+			delete(t.entries, other)
+		}
+	}
+	for other := range t.pids {
+		if other != key && !slices.ContainsFunc(t.wants, func(want treeWant) bool { return want.key == other }) {
+			delete(t.pids, other)
+		}
+	}
+	for pid, until := range t.slow {
+		if !time.Now().Before(until) {
+			delete(t.slow, pid)
+		}
+	}
 	t.entries[key] = treeEntry{model: model, mark: mark, began: began}
 }
 
@@ -238,7 +258,14 @@ func (t *treeCache) load(ctx context.Context, key string, load treeLoad, backgro
 		close(flight.done)
 	}()
 	model, err := load(ctx, background)
-	t.noted(key, model, time.Since(began), err)
+	// How long the application took to answer, without the wait for a turn on the worker
+	// behind other reads, which says nothing of it. A read that failed is told slow by its
+	// error alone.
+	var took time.Duration
+	if model != nil {
+		took = model.took
+	}
+	t.noted(key, model, took, err)
 	if err == nil && t.acting.Load() == 0 {
 		t.store(key, model, mark, began)
 	}

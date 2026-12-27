@@ -190,7 +190,7 @@ func (r *request) answer() {
 			close(r.done)
 		}
 	}()
-	r.result, r.err = r.function(r.arguments)
+	r.result, r.err = Guard(func() (any, error) { return r.function(r.arguments) })
 	answered = true
 	close(r.done)
 }
@@ -200,7 +200,7 @@ func (r *request) answer() {
 // in turn until it answers.
 func (c *Context) serve(function Function, arguments []Value) (any, error) {
 	if len(c.running) == 0 {
-		return function(arguments)
+		return Guard(func() (any, error) { return function(arguments) })
 	}
 	r := &request{function: function, arguments: arguments, done: make(chan struct{})}
 	c.running[len(c.running)-1].requests <- r
@@ -266,9 +266,11 @@ func (c *Context) Close() {
 		for _, value := range []lib.TJSValue{c.describer, c.uint8Array, c.isUint8Array, c.errorClass} {
 			c.free(value)
 		}
+		// Before the runtime is freed: its address is free for the next context from then
+		// on, whose own entry a later delete would take out.
+		runtimes.Delete(c.runtime)
 		lib.XJS_FreeContext(c.tls, c.context)
 		lib.XJS_FreeRuntime(c.tls, c.runtime)
-		runtimes.Delete(c.runtime)
 		libc.Xfree(c.tls, c.scratch)
 		c.tls.Close()
 		c.quit = true
@@ -442,7 +444,12 @@ func (v Value) Call(arguments ...Value) (Value, error) {
 			refs[index] = argument.value()
 		}
 		argv := c.values(refs)
-		value := lib.XJS_Call(c.tls, c.context, v.ref, undefined, int32(len(refs)), argv)
+		// The function is held for the call: QuickJS runs it without a reference of its own,
+		// so one that drops its last reference as it runs, as a timer's callback that clears
+		// its timer does, would be freed under itself.
+		function := c.dup(v.ref)
+		value := lib.XJS_Call(c.tls, c.context, function, undefined, int32(len(refs)), argv)
+		c.free(function)
 		libc.Xfree(c.tls, argv)
 		out, err = c.finish(value)
 	})

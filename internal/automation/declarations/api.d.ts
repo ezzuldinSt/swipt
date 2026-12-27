@@ -428,6 +428,53 @@ declare module "@swipt/api/accessibility" {
     selector: AccessibilitySelector | readonly AccessibilitySelector[],
     options?: FindOptions,
   ): Promise<AccessibilityElement | null>;
+  export interface WaitForOptions extends CallOptions {
+    /** "present", the default, waits for an element to match; "absent" for none to. */
+    readonly state?: "present" | "absent";
+    /** 10000 by default. */
+    readonly timeoutMs?: number;
+    readonly depth?: number;
+  }
+
+  /**
+   * Reads the screen until an element matches, which it answers, or with `state: "absent"` until
+   * none does, as for a spinner or an alert to go. The screen is read at every change the device
+   * tells of and every half second besides; a TimeoutError when the time runs out.
+   *
+   * @example
+   * await accessibility.tap({ label: "Sign In" });
+   * await accessibility.waitFor({ role: "activityIndicator" }, { state: "absent" });
+   */
+  export function waitFor(
+    selector: AccessibilitySelector | readonly AccessibilitySelector[],
+    options?: WaitForOptions,
+  ): Promise<AccessibilityElement | null>;
+
+  export interface ScrollOptions extends CallOptions, ObserveOptions {
+    /** An element of the scroll view to move; the largest scroll view of the screen without it. */
+    readonly within?: AccessibilityElement;
+    /** How many pages, 1 by default and at most 50; it stops at the end. */
+    readonly pages?: number;
+  }
+
+  export interface ScrollResult extends Observation {
+    /** Whether it moved at all: false at the end of its content. */
+    readonly moved: boolean;
+    /** The pages it moved by. */
+    readonly pages: number;
+    /** The scroll view, as "the table \"Settings\"". */
+    readonly container: string;
+  }
+
+  /**
+   * Scrolls by pages toward the content further down, up, left or right: with the scroll view's
+   * own action, or a drag across it where that moves nothing. No coordinates to work out.
+   */
+  export function scroll(
+    direction: "down" | "up" | "left" | "right",
+    options?: ScrollOptions,
+  ): Promise<ScrollResult>;
+
   export interface ElementOptions extends CallOptions {
     /** With a selector, also the time to wait for a match. */
     readonly timeoutMs?: number;
@@ -441,6 +488,8 @@ declare module "@swipt/api/accessibility" {
     readonly snapshot?: AccessibilitySnapshot;
     /** With `observe: "frame"`: the frame the screen settled on. */
     readonly frame?: RasterImage;
+    /** Why the screen could not be looked at after the action, which was done all the same: the app stopped answering, or the stream closed. No snapshot or frame comes with it. */
+    readonly observeError?: { readonly name: string; readonly message: string };
   }
 
   export interface ObserveOptions {
@@ -485,7 +534,7 @@ declare module "@swipt/api/accessibility" {
     /**
      * With verify, when nothing changed and the tap's point was in doubt, tries again in turn: at a safer point of the element, after scrolling it clear of the app's bars, and with its press action, stopping at the first that changes something; on by default.
      * The point is in doubt when the element was partial or off the screen, lay within 80 pt of the app's bars or by a cover, moved or animated before the tap, or the hit test answered another element.
-     * A whole, clear and steady element is never tried again: its tap may rightly change nothing, or show it after 800 ms, and a second tap would act twice. Nor is any element when the live screen cannot be watched. Nor is an element already selected, or one whose label or identifier names an irreversible or outward action (Send, Pay, Buy, Delete, Remove, Reset, Confirm, Allow, Call, Post, Share, Sign Out and the like, in English).
+     * A whole, clear and steady element is never tried again: its tap may rightly change nothing, or show it after 800 ms, and a second tap would act twice. Nor is any element when the live screen cannot be watched. Nor is an element already selected, or one whose label or identifier names an irreversible or outward action (Send, Pay, Buy, Delete, Remove, Reset, Confirm, Allow, Call, Post, Share, Sign Out and the like, in English and Arabic).
      */
     readonly recover?: boolean;
     /** With a selector that matches nothing on the screen, searches the pages of the screen as find's `scroll` does. */
@@ -570,6 +619,19 @@ declare module "@swipt/api/input" {
     combination: KeyCombination,
     options?: CallOptions,
   ): Promise<void>;
+  /**
+   * Writes text into what has the keyboard's focus. "keys", the default, presses the keys of a
+   * hardware keyboard one after another: the printable ASCII characters, tab and newline (as
+   * Return), at most 4000 of them, read by iOS in the language of the active keyboard, so they
+   * come out as written while that is a Latin one. "paste" writes any text at once: it puts the
+   * text on the device's pasteboard, replacing what was there, and presses cmd+V. Tap the field
+   * first; accessibility.setText replaces a field's whole text without the keyboard. The app shows
+   * the text a moment after this resolves: accessibility.waitFor the field's value to read it.
+   */
+  export function type(
+    text: string,
+    options?: CallOptions & { readonly method?: "keys" | "paste" },
+  ): Promise<void>;
   export function pressHome(options?: CallOptions): Promise<void>;
   export function openAppSwitcher(options?: CallOptions): Promise<void>;
   export function pressPower(options?: CallOptions): Promise<void>;
@@ -602,6 +664,13 @@ declare module "@swipt/api/device" {
     readonly name: string;
     readonly version?: string;
     readonly build?: string;
+  }
+
+  export interface RunningApplication {
+    readonly bundleId: string;
+    readonly name: string;
+    /** The processes of its bundle: its own first, then those of its extensions. */
+    readonly pids: readonly number[];
   }
 
   export interface ApplicationStateEvent {
@@ -737,6 +806,18 @@ declare module "@swipt/api/device" {
     file: FileHandle | string,
     options?: InstallOptions,
   ): Promise<InstalledApplication>;
+  /** The installed apps that have a process now, in the front or behind it, by bundle identifier. */
+  export function runningApplications(
+    options?: CallOptions,
+  ): Promise<RunningApplication[]>;
+  /**
+   * Ends an app's processes, as a swipe up in the app switcher does, and waits until they are
+   * gone; its next launch starts it afresh. Answers whether it was running. SpringBoard is refused.
+   */
+  export function terminateApplication(
+    bundleId: string,
+    options?: CallOptions,
+  ): Promise<boolean>;
   /** Removes an app and its data. */
   export function uninstallApplication(
     bundleId: string,
@@ -765,6 +846,7 @@ declare module "@swipt/api/device" {
 declare module "@swipt/api/screen" {
   import type { CallOptions, ObservableState, Point, Rect } from "@swipt/api";
   import type { AccessibilityElement } from "@swipt/api/accessibility";
+  import type { TapElementOptions, TapResult } from "@swipt/api/accessibility";
   import type { FileHandle } from "@swipt/api/file-system";
   import type { ImageDifference, RasterImage } from "@swipt/api/image";
 
@@ -950,6 +1032,63 @@ declare module "@swipt/api/screen" {
     target: string | RegExp,
     options?: LocateOptions,
   ): Promise<Located | null>;
+  /** One thing on the screen a tap can aim at, numbered in reading order. */
+  export interface ScreenMark {
+    /** The number drawn on the image, from 1. */
+    readonly id: number;
+    /** "accessibility" for an element of the front app, "text" for a line read off the frame. */
+    readonly source: "accessibility" | "text";
+    readonly role: string;
+    /** The element's label, else its value or placeholder; the line for text read off the frame. */
+    readonly text: string;
+    /** The part of it that shows on the screen. */
+    readonly frame: Rect;
+    /** Where a tap reaches it. */
+    readonly point: Point;
+    readonly element?: AccessibilityElement;
+  }
+
+  export interface ScreenMarks {
+    /** The front app's bundle identifier. */
+    readonly app: string;
+    /** The screen with every mark's outline and number drawn on it. */
+    readonly image: RasterImage;
+    readonly marks: readonly ScreenMark[];
+    /** Set when the screen has more than `limit` marks, of which the first in reading order are kept. */
+    readonly truncated?: true;
+    /** The mark of a number; a RangeError for a number that is not on the image. */
+    get(id: number): ScreenMark;
+    /** Taps a mark: its element as accessibility.tap does, with the effect verified, or the point of text read off the frame. */
+    tap(id: number, options?: TapElementOptions): Promise<TapResult>;
+    /** One line a mark: `#3 button "Wi-Fi" value="On" [16,214,408,44]`. */
+    toString(): string;
+  }
+
+  export interface MarksOptions extends CallOptions {
+    /** Also reads the text of the frame and marks the lines no element covers. On by itself when accessibility finds fewer than three marks, as in a game or on a canvas. */
+    readonly text?: boolean;
+    /** Only what lies in this part of the screen. */
+    readonly region?: Rect;
+    /** The most marks, 150 by default and at most 400. */
+    readonly limit?: number;
+    /** The size of the image, from above 0 to 1: 0.5 is enough to read the numbers and a quarter of the pixels. */
+    readonly scale?: number;
+  }
+
+  /**
+   * The screen as numbered marks: every control and cell of the front app that shows, the text
+   * and images that stand alone, and what SpringBoard shows over the app, each with an outline
+   * and a number on the image. One call answers what a snapshot and a screenshot answer between
+   * them, with the two already matched, so that "tap the third one" is `marks.tap(3)`. The keys
+   * of the keyboard are left out: input.type writes text.
+   *
+   * @example
+   * const marks = await screen.marks({ scale: 0.5 });
+   * show(marks.image);
+   * console.log(String(marks));
+   * await marks.tap(7);
+   */
+  export function marks(options?: MarksOptions): Promise<ScreenMarks>;
   export const frames: ObservableState<RasterImage>;
   export function waitFor(
     predicate: (frame: RasterImage) => boolean | Promise<boolean>,
@@ -993,6 +1132,12 @@ declare module "@swipt/api/image" {
   export type Color =
     `#${string}` | readonly [red: number, green: number, blue: number];
   export type ImageFormat = "png" | "jpeg" | "heic";
+
+  /** A numbered outline annotate draws. */
+  export interface ImageMark {
+    readonly frame: Rect;
+    readonly id: number;
+  }
 
   export interface TemplateMatch {
     readonly frame: Rect;
@@ -1081,6 +1226,11 @@ declare module "@swipt/api/image" {
       readonly height?: number;
     }): RasterImage;
     rotate(degrees: number): RasterImage;
+    /**
+     * A copy with numbered outlines drawn over it: each mark's frame, in the image's space, and
+     * its number in a tag at a corner of it. At most 400 marks. Not on the macOS engine yet.
+     */
+    annotate(marks: readonly ImageMark[]): RasterImage;
     grayscale(): RasterImage;
     threshold(level?: number | "otsu"): RasterImage;
     mask(color: Color, options?: { readonly tolerance?: number }): RasterImage;
@@ -1507,7 +1657,8 @@ declare module "expo-sqlite" {
   }
 
   export interface SQLiteProviderAssetSource {
-    assetId: number;
+    /** What requiring the database file returns, a file of assets, or a path in the assets directory. */
+    assetId: string | { readonly uri: string };
     forceOverwrite?: boolean;
   }
 

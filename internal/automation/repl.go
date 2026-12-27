@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -404,18 +405,22 @@ func (e *engine) end(exec *execution, err error) {
 		stop()
 	}
 	var operations, timers, subscriptions int
+	var droppedOperations, droppedSubscriptions []string
 	for id, op := range e.ops {
 		if op.exec == exec {
 			op.cancel()
 			delete(e.ops, id)
 			operations++
+			droppedOperations = append(droppedOperations, id)
 		}
 	}
 	kept := e.timers[:0]
 	for _, it := range e.timers {
 		if it.exec == exec {
 			it.release()
-			timers++
+			if !it.quiet {
+				timers++
+			}
 		} else {
 			kept = append(kept, it)
 		}
@@ -427,6 +432,7 @@ func (e *engine) end(exec *execution, err error) {
 			it.cancel()
 			delete(e.subscriptions, id)
 			subscriptions++
+			droppedSubscriptions = append(droppedSubscriptions, id)
 		}
 	}
 	if err == nil {
@@ -448,6 +454,47 @@ func (e *engine) end(exec *execution, err error) {
 		}
 	}
 	exec.err = err
+	exec.ended = true
 	close(exec.done)
 	exec.cancel(errEnded)
+	e.abandon(exec, droppedOperations, droppedSubscriptions)
+}
+
+// abandonedMessage is what the runtime rejects an abandoned call with (async.ts).
+const (
+	abandonedMessage = "the script that made this call ended before its answer"
+	abandonLimit     = time.Second
+	leftoverLimit    = 64
+)
+
+// abandon settles, on the script's side, the calls and streams that were pending as their
+// execution ended. Their promises were left as they were before, which held whatever stood
+// behind them for good: a database connection runs its calls one after another, so one call
+// pending as a script ended, or cut off by its time limit, made every later call on that
+// connection wait until the session was reset.
+//
+// What is left of the script may resume on these rejections. It runs as the ended execution:
+// it starts no timer or stream, its calls are refused in turn (startOperation), and it is cut
+// off after abandonLimit.
+func (e *engine) abandon(exec *execution, operations, subscriptions []string) {
+	if len(operations)+len(subscriptions) == 0 || e.ctx.Err() != nil {
+		return
+	}
+	slices.Sort(operations)
+	slices.Sort(subscriptions)
+	guard, release := context.WithTimeout(e.ctx, abandonLimit)
+	defer release()
+	e.current = exec
+	defer e.context.TerminateOn(guard)()
+	failure := FailureOf(&Failure{Name: "AbortError", Message: abandonedMessage})
+	for _, id := range operations {
+		if e.callHook(e.hooks.drop, id) != nil {
+			return
+		}
+	}
+	for _, id := range subscriptions {
+		if e.callHook(e.hooks.end, id, failure) != nil {
+			return
+		}
+	}
 }

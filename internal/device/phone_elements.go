@@ -16,6 +16,13 @@ func (p *Phone) Find(ctx context.Context, selectors []*Selector, depth int64) (*
 	return p.find(ctx, selectors, depth, true)
 }
 
+// FindFresh is Find that reads the screen anew: a tree kept from an earlier read is current
+// until an event tells otherwise or it is three seconds old, and a change that adds or removes
+// no element, a value that counts up, tells nothing. It is for a search that polls for one.
+func (p *Phone) FindFresh(ctx context.Context, selectors []*Selector, depth int64) (*View, uint64, error) {
+	return p.find(ctx, selectors, depth, false)
+}
+
 // find reads the screen for the selectors as Find does; with kept, it may
 // answer the tree kept from an earlier read while that is current.
 func (p *Phone) find(ctx context.Context, selectors []*Selector, depth int64, kept bool) (*View, uint64, error) {
@@ -222,7 +229,7 @@ func (p *Phone) PerformAction(ctx context.Context, ref, name string, ready func(
 		element := node.AX
 		s.target = Aim{
 			Element: describeElement(element), Visible: node.Visible, Risky: riskyWord(element), Selected: element.Selected,
-			mark: Mark{element: &element, front: node.model.Root.AX.Ref.PID, generation: node.model.generation},
+			mark: Mark{element: &element, front: c.frontProcess(node.model), generation: node.model.generation},
 		}
 		if ready != nil {
 			ready(ctx)

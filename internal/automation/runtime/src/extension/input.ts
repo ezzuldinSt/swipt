@@ -59,6 +59,16 @@ export const pressKey = (combination: string, options?: Options) => {
   }
   return act("input.pressKey", [combination], check(options, []));
 };
+export const type = (text: string, options?: Options) => {
+  if (typeof text !== "string") {
+    throw new TypeError("the text must be a string");
+  }
+  const { method = "keys" } = optionsOf(options, ["method"]);
+  if (method !== "keys" && method !== "paste") {
+    throw new TypeError('method must be "keys" or "paste"');
+  }
+  return act("input.type", [text, { method }], options);
+};
 export const pressHome = button("home");
 export const openAppSwitcher = button("appSwitcher");
 export const pressPower = button("power");

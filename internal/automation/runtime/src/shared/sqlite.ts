@@ -84,11 +84,15 @@ export interface SQLiteBackupOptions {
   destDatabaseName?: string;
 }
 
-const isPlainObject = (value: unknown): value is Record<string, unknown> =>
-  value !== null &&
-  typeof value === "object" &&
-  !Array.isArray(value) &&
-  !(value instanceof Uint8Array);
+// Only an object written as one names parameters: a Date or an ArrayBuffer
+// given alone is one value to bind, and bound nothing when read as names.
+const isPlainObject = (value: unknown): value is Record<string, unknown> => {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return false;
+  }
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+};
 
 const encodeValue = (value: unknown): unknown => {
   switch (typeof value) {
@@ -166,7 +170,8 @@ const toBytes = (value: unknown, name: string): Uint8Array => {
   throw new TypeError(`${name} must be a Uint8Array`);
 };
 
-const nameOf = (path: string) => path.slice(path.lastIndexOf("/") + 1);
+const nameOf = (path: string) =>
+  path.slice(Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1);
 
 export const deepEqual = (a: unknown, b: unknown): boolean => {
   if (a === b) {
@@ -755,7 +760,9 @@ export function createSQLite(bridge: SQLiteBridge) {
       try {
         yield* await statement.executeAsync<T>(...params);
       } finally {
-        await statement.finalizeAsync();
+        // Without a wait: a loop left early does not wait for this, and a
+        // call still under way as the script ends is not answered.
+        statement.finalizeSync();
       }
     }
 
@@ -792,7 +799,10 @@ export function createSQLite(bridge: SQLiteBridge) {
         await this.#connection.callAsync<Opened>({ op: "connect" }),
       );
       try {
-        await transaction.execAsync("BEGIN");
+        // The write lock is taken at once. Begun without it, two of these at
+        // a time both read, and the second to write was refused as locked,
+        // its update lost.
+        await transaction.execAsync("BEGIN IMMEDIATE");
         await task(transaction);
         await transaction.execAsync("COMMIT");
       } catch (error) {

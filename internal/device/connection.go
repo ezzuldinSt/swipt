@@ -663,10 +663,16 @@ func (s *Connection) serveDevice(session context.Context, device *coredevice.Dev
 			s.closeErr = err
 		}
 		s.access.Unlock()
-		if !closed && session.Err() != nil {
+		switch {
+		case closed:
+			return err
+		case session.Err() != nil:
 			s.logger.Warn(E.Cause(err, "disconnect the device"))
+			return err
 		}
-		return err
+		// The connection ended by itself, and clearing up after a device that is gone fails
+		// as a matter of course: that must not stand in for why it ended, or for a reroute.
+		s.logger.Debug(E.Cause(err, "disconnect the device"))
 	}
 	if err := session.Err(); err != nil {
 		return err

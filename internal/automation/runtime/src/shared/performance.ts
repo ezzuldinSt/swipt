@@ -332,9 +332,11 @@ export function createPerformance(host: PerformanceHost) {
   };
 
   const schedule = () => {
+    // Not a timer: one is dropped with the script that set it, and queued then
+    // stayed set, which silenced every observer of the session.
     if (!queued) {
       queued = true;
-      setTimeout(notify, 0);
+      void Promise.resolve().then(notify);
     }
   };
 

@@ -106,6 +106,17 @@ export const launchApplication = (
     options,
   );
 
+export const runningApplications = (options?: Options) =>
+  invoke<{ bundleId: string; name: string; pids: number[] }[]>(
+    "device.runningApplications",
+    [],
+    { signal: signalOf(check(options, [])) },
+  );
+export const terminateApplication = (bundleId: string, options?: Options) =>
+  invoke<boolean>("device.terminateApplication", [bundleIdOf(bundleId)], {
+    signal: signalOf(check(options, [])),
+  });
+
 type InstallEvent =
   | InstallProgress
   | { readonly installed: InstalledApplication }

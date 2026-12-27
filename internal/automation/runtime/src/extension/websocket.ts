@@ -176,7 +176,10 @@ export const WebSocket = defineInterface(
         return;
       }
       if (this.#state !== CONNECTING) {
+        // Closed while it connected, and the connection had just succeeded:
+        // it ends as one that was cut off does, with its events.
         native.release(opened.socket);
+        this.#finish(1006, "", false, this.#connecting.signal.reason);
         return;
       }
       this.#socket = opened.socket;

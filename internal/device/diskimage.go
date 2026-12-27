@@ -117,7 +117,8 @@ func (s *Connection) updateDiskImage(ctx context.Context, images *imagemounter.C
 }
 
 func (s *Connection) diskImageFiles(ctx context.Context, directory string, variant imagemounter.Variant) (string, error) {
-	if imagemounter.Verify(ctx, directory, variant) == nil {
+	flat := imagemounter.Verify(ctx, directory, variant)
+	if flat == nil {
 		return directory, nil
 	}
 	if err := ctx.Err(); err != nil {
@@ -130,6 +131,11 @@ func (s *Connection) diskImageFiles(ctx context.Context, directory string, varia
 	}
 	if err := ctx.Err(); err != nil {
 		return "", err
+	}
+	// A copy lying in the directory itself that fails its digests is a damaged copy, which
+	// the caller must hear of as such, and not as there being none in the variant's folder.
+	if errors.Is(err, fs.ErrNotExist) && imagemounter.IsMismatch(flat) {
+		return "", E.Cause(flat, "verify ", variant)
 	}
 	return "", E.Cause(err, "verify ", variant)
 }

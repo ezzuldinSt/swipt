@@ -143,6 +143,14 @@ func (s *Server) handler(prefix string, credential *Credential) http.Handler {
 			s.options.Console.ServeHTTP(w, r)
 			return
 		}
+		// A listener on this computer's loopback address that asks for no token is reached by
+		// any page open in a browser here. A page of another site is kept out by its Host,
+		// which names that site even when its name was made to resolve to 127.0.0.1, and from
+		// the socket by its Origin (serveWebSocket).
+		if credential == nil && servedOnLoopback(r) && !loopbackHost(r.Host) {
+			http.Error(w, "this API answers only requests addressed to this computer's loopback address", http.StatusForbidden)
+			return
+		}
 		r = r.WithContext(context.WithValue(r.Context(), credentialKey{}, credential))
 		contentType := r.Header.Get("Content-Type")
 		switch {
@@ -170,6 +178,28 @@ func (s *Server) handler(prefix string, credential *Credential) http.Handler {
 		}
 		handler(w, r)
 	}))
+}
+
+// servedOnLoopback tells whether the request came in on a loopback address of this computer.
+func servedOnLoopback(r *http.Request) bool {
+	local, _ := r.Context().Value(http.LocalAddrContextKey).(net.Addr)
+	address, isTCP := local.(*net.TCPAddr)
+	return isTCP && address.IP.IsLoopback()
+}
+
+// loopbackHost holds for a Host header naming this computer's loopback address, which a page
+// of another site cannot send even through a DNS name that resolves to 127.0.0.1.
+func loopbackHost(hostPort string) bool {
+	host, _, err := net.SplitHostPort(hostPort)
+	if err != nil {
+		host = hostPort
+	}
+	host = strings.Trim(host, "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func (s *Server) Serve(listener net.Listener, prefix string, credential *Credential) error {
@@ -334,7 +364,8 @@ func (s *Server) Close() error {
 	}
 	s.closed = true
 	ended := s.takeSessions()
-	servers := s.servers
+	// A copy: each Serve takes its server out of the list as it returns, under this lock.
+	servers := slices.Clone(s.servers)
 	s.access.Unlock()
 	var err error
 	for _, server := range servers {

@@ -135,6 +135,53 @@ export declare function find(
   selector: AccessibilitySelector | readonly AccessibilitySelector[],
   options?: FindOptions,
 ): Promise<AccessibilityElement | null>;
+export interface WaitForOptions extends CallOptions {
+  /** "present", the default, waits for an element to match; "absent" for none to. */
+  readonly state?: "present" | "absent";
+  /** 10000 by default. */
+  readonly timeoutMs?: number;
+  readonly depth?: number;
+}
+
+/**
+ * Reads the screen until an element matches, which it answers, or with `state: "absent"` until
+ * none does, as for a spinner or an alert to go. The screen is read at every change the device
+ * tells of and every half second besides; a TimeoutError when the time runs out.
+ *
+ * @example
+ * await accessibility.tap({ label: "Sign In" });
+ * await accessibility.waitFor({ role: "activityIndicator" }, { state: "absent" });
+ */
+export declare function waitFor(
+  selector: AccessibilitySelector | readonly AccessibilitySelector[],
+  options?: WaitForOptions,
+): Promise<AccessibilityElement | null>;
+
+export interface ScrollOptions extends CallOptions, ObserveOptions {
+  /** An element of the scroll view to move; the largest scroll view of the screen without it. */
+  readonly within?: AccessibilityElement;
+  /** How many pages, 1 by default and at most 50; it stops at the end. */
+  readonly pages?: number;
+}
+
+export interface ScrollResult extends Observation {
+  /** Whether it moved at all: false at the end of its content. */
+  readonly moved: boolean;
+  /** The pages it moved by. */
+  readonly pages: number;
+  /** The scroll view, as "the table \"Settings\"". */
+  readonly container: string;
+}
+
+/**
+ * Scrolls by pages toward the content further down, up, left or right: with the scroll view's
+ * own action, or a drag across it where that moves nothing. No coordinates to work out.
+ */
+export declare function scroll(
+  direction: "down" | "up" | "left" | "right",
+  options?: ScrollOptions,
+): Promise<ScrollResult>;
+
 export interface ElementOptions extends CallOptions {
   /** With a selector, also the time to wait for a match. */
   readonly timeoutMs?: number;
@@ -148,6 +195,8 @@ export interface Observation {
   readonly snapshot?: AccessibilitySnapshot;
   /** With `observe: "frame"`: the frame the screen settled on. */
   readonly frame?: RasterImage;
+  /** Why the screen could not be looked at after the action, which was done all the same: the app stopped answering, or the stream closed. No snapshot or frame comes with it. */
+  readonly observeError?: { readonly name: string; readonly message: string };
 }
 
 export interface ObserveOptions {
@@ -192,7 +241,7 @@ export interface TapElementOptions extends ElementOptions, ObserveOptions {
   /**
    * With verify, when nothing changed and the tap's point was in doubt, tries again in turn: at a safer point of the element, after scrolling it clear of the app's bars, and with its press action, stopping at the first that changes something; on by default.
    * The point is in doubt when the element was partial or off the screen, lay within 80 pt of the app's bars or by a cover, moved or animated before the tap, or the hit test answered another element.
-   * A whole, clear and steady element is never tried again: its tap may rightly change nothing, or show it after 800 ms, and a second tap would act twice. Nor is any element when the live screen cannot be watched. Nor is an element already selected, or one whose label or identifier names an irreversible or outward action (Send, Pay, Buy, Delete, Remove, Reset, Confirm, Allow, Call, Post, Share, Sign Out and the like, in English).
+   * A whole, clear and steady element is never tried again: its tap may rightly change nothing, or show it after 800 ms, and a second tap would act twice. Nor is any element when the live screen cannot be watched. Nor is an element already selected, or one whose label or identifier names an irreversible or outward action (Send, Pay, Buy, Delete, Remove, Reset, Confirm, Allow, Call, Post, Share, Sign Out and the like, in English and Arabic).
    */
   readonly recover?: boolean;
   /** With a selector that matches nothing on the screen, searches the pages of the screen as find's `scroll` does. */

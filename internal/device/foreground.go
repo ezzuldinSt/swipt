@@ -114,6 +114,30 @@ func (f *foreground) get(ctx context.Context) (frontApplication, error) {
 // known answers the pid of the app in front when get would answer it without
 // reading.
 // lastPID is the process last seen in front, however long ago, or 0.
+// frontmostPID is the process the accessibility service named in front last, or 0.
+func (f *foreground) frontmostPID() uint64 {
+	if f == nil {
+		return 0
+	}
+	f.access.Lock()
+	defer f.access.Unlock()
+	return f.frontmost
+}
+
+// frontProcess is the process in front as an action on an element of the model begins, which
+// Reaction compares with the one in front afterwards. An element need not belong to it: one
+// of SpringBoard read over an application, as a banner is, comes from a read whose root is
+// SpringBoard while the application stays in front.
+func (c *conn) frontProcess(model *PhoneModel) uint64 {
+	if front := c.front.frontmostPID(); front != 0 {
+		return front
+	}
+	if model != nil && model.Root != nil {
+		return model.Root.AX.Ref.PID
+	}
+	return 0
+}
+
 func (f *foreground) lastPID() uint64 {
 	if f == nil {
 		return 0
@@ -169,7 +193,10 @@ func (f *foreground) read(ctx context.Context) (frontApplication, error) {
 	if front.bundleID == springboardBundleID {
 		front = f.beneath(ctx, front)
 	} else if f.contradicted(ctx, front) {
-		return f.current, nil
+		f.access.Lock()
+		current := f.current
+		f.access.Unlock()
+		return current, nil
 	}
 	return f.saw(front), nil
 }
@@ -256,6 +283,11 @@ func (f *foreground) beneath(ctx context.Context, springboard frontApplication) 
 }
 
 func (f *foreground) foregroundProcesses(ctx context.Context, pids []uint64) ([]uint64, error) {
+	// A caller may come with the connection's own context, which never ends by itself, and on
+	// the accessibility worker, behind which every read and action waits: an instruments
+	// connection that stays open and answers nothing must not hold them for good.
+	ctx, cancel := context.WithTimeout(ctx, processProbeLimit)
+	defer cancel()
 	f.infoAccess.Lock()
 	defer f.infoAccess.Unlock()
 	if f.info != nil && f.info.Err() != nil {

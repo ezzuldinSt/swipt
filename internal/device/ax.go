@@ -3,6 +3,7 @@ package device
 import (
 	"context"
 	"errors"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -193,6 +194,18 @@ func (w *axWorker) run() {
 	w.closeClient()
 }
 
+// guarded runs a job and answers a panic in it as the job's error: every read and action of
+// every caller runs on this one worker, and a panic nothing recovers ends the process.
+func (w *axWorker) guarded(job *axJob, client *accessibility.RemoteClient) (value any, err error) {
+	defer func() {
+		if fault := recover(); fault != nil {
+			w.logger.Error("an accessibility job panicked: ", fault, "\n", string(debug.Stack()))
+			value, err = nil, E.New("internal error in the accessibility worker: ", fault)
+		}
+	}()
+	return job.run(job.ctx, client)
+}
+
 func (w *axWorker) execute(job *axJob) (any, error) {
 	if job.action {
 		defer w.conn.tree.act()()
@@ -204,7 +217,7 @@ func (w *axWorker) execute(job *axJob) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	value, err := job.run(job.ctx, client)
+	value, err := w.guarded(job, client)
 	silent, isSilent := errors.AsType[*accessibility.SilentFrontmostError](err)
 	switch {
 	case err == nil:
@@ -352,10 +365,16 @@ func (w *axWorker) stalled(job *axJob, stall error) error {
 		named, reason = stalled.PID, stalled.Reason
 	}
 	pid, subject, basis, shown := w.shown(named)
+	// The request went to the device before the wait began, and the application carries it
+	// out once it answers again: a caller that hears nothing of that acts a second time.
+	performed := ""
+	if job.action {
+		performed = "; the action may have been performed"
+	}
 	if shown {
 		waited, due := w.notAnswered(pid, time.Now())
 		if !due {
-			detail := subject + " has not answered the accessibility service yet: " + reason + "; " + basis + ", so the service is left running"
+			detail := subject + " has not answered the accessibility service yet: " + reason + "; " + basis + ", so the service is left running" + performed
 			w.logger.Warn(detail)
 			return E.Extend(ErrNotAnswering, detail)
 		}
@@ -370,10 +389,6 @@ func (w *axWorker) stalled(job *axJob, stall error) error {
 	}
 	w.conn.connection.recordStall(w.conn.front.lastPID())
 	w.conn.connection.setAXClean(false)
-	performed := ""
-	if job.action {
-		performed = "; the action may have been performed"
-	}
 	if err := w.restart("it stopped answering"); err != nil {
 		return E.Extend(ErrStalled, reason, "; ", waited, performed, "; restarting it failed: ", err)
 	}

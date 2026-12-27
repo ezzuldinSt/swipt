@@ -77,6 +77,11 @@ type execution struct {
 	cleanup  []func() bool
 	done     chan struct{}
 	err      error
+	// ended is set once the execution is over. What is left of its script may still run
+	// when a promise it holds settles, and then starts nothing: no timer or stream, and its
+	// calls are refused, leftover counting them (abandon).
+	ended    bool
+	leftover int
 }
 
 type pendingOperation struct {
@@ -89,6 +94,7 @@ type timer struct {
 	at        time.Time
 	delay     time.Duration
 	interval  bool
+	quiet     bool
 	nesting   int
 	callback  jsc.Value
 	arguments []jsc.Value
@@ -116,9 +122,9 @@ type subscription struct {
 }
 
 type hooks struct {
-	settle, deliver, end, describe jsc.Value
-	load, call, start, abort       jsc.Value
-	repl, launch                   jsc.Value
+	settle, drop, deliver, end, describe jsc.Value
+	load, call, start, abort             jsc.Value
+	repl, launch                         jsc.Value
 }
 
 type entry struct {
@@ -335,7 +341,7 @@ func (h *Host) newEngine(swiplet Swiplet, dialog Dialog, logger log.ContextLogge
 	}
 	defer installed.Release()
 	for name, slot := range map[string]*jsc.Value{
-		"settle": &e.hooks.settle, "deliver": &e.hooks.deliver, "end": &e.hooks.end, "describe": &e.hooks.describe,
+		"settle": &e.hooks.settle, "drop": &e.hooks.drop, "deliver": &e.hooks.deliver, "end": &e.hooks.end, "describe": &e.hooks.describe,
 		"load": &e.hooks.load, "call": &e.hooks.call, "start": &e.hooks.start, "abort": &e.hooks.abort,
 		"repl": &e.hooks.repl, "launch": &e.hooks.launch,
 	} {
@@ -345,7 +351,12 @@ func (h *Host) newEngine(swiplet Swiplet, dialog Dialog, logger log.ContextLogge
 	}
 	e.context.SetDescriber(e.hooks.describe)
 	e.context.SetUnhandledRejection(func(arguments []jsc.Value) (any, error) {
-		e.log(log.LevelError, "a promise was rejected with nothing to handle it: "+arguments[1].Describe())
+		reason := arguments[1].Describe()
+		// A call given up as its script ended was told of then, as pending.
+		if strings.Contains(reason, abandonedMessage) {
+			return nil, nil
+		}
+		e.log(log.LevelError, "a promise was rejected with nothing to handle it: "+reason)
 		return nil, nil
 	})
 	return e, nil
@@ -429,8 +440,9 @@ func (e *engine) natives() map[string]jsc.Function {
 		"encodeText":             e.encodeText,
 		"decodeText":             e.decodeText,
 		"chunk":                  e.chunk,
-		"setTimeout":             e.schedule(false),
-		"setInterval":            e.schedule(true),
+		"setTimeout":             e.schedule(false, false),
+		"setQuietTimeout":        e.schedule(false, true),
+		"setInterval":            e.schedule(true, false),
 		"clearTimer":             e.clear,
 	}
 }
@@ -453,7 +465,13 @@ func (e *engine) sqlite(arguments []jsc.Value) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return e.host.SQLite(e, e.dataOwner(), []byte(values[0]))
+	value, err := e.host.SQLite(e.current.ctx, e, e.dataOwner(), []byte(values[0]))
+	if err != nil {
+		// The script throws it by the name the asynchronous call rejects with: thrown here,
+		// it was a plain Error with the message's inner prefix on it.
+		return map[string]any{"failure": FailureOf(err)}, nil
+	}
+	return value, nil
 }
 
 func texts(arguments []jsc.Value, count int) ([]string, error) {
@@ -477,6 +495,18 @@ func (e *engine) startOperation(arguments []jsc.Value) (any, error) {
 		return nil, err
 	}
 	id, name, encoded := values[0], values[1], values[2]
+	// The rest of a script that has ended starts nothing. Its calls are refused as the ones
+	// pending at its end were, so that what clears up after it, a finally that closes a
+	// statement, ends too; past leftoverLimit they are left unanswered, which stops a loop
+	// that tries again on every failure.
+	if e.current.ended {
+		if e.current.leftover < leftoverLimit {
+			e.current.leftover++
+			e.ops[id] = &pendingOperation{cancel: func() {}, exec: e.current}
+			e.ready = append(e.ready, completion{id: id})
+		}
+		return nil, nil
+	}
 	run, found := operations[name]
 	if !found {
 		e.ready = append(e.ready, completion{id: id, err: E.New("unknown operation ", name)})
@@ -492,11 +522,11 @@ func (e *engine) startOperation(arguments []jsc.Value) (any, error) {
 	call := &operation{engine: e, exec: e.current, name: name, args: args}
 	go func() {
 		started := time.Now()
-		value, err := run(ctx, call)
+		value, err := guarded(run, ctx, call)
 		attempted := started
 		if call.dropped(ctx, err, attempted) && slices.Contains(readOperations, name) {
 			attempted = time.Now()
-			value, err = run(ctx, call)
+			value, err = guarded(run, ctx, call)
 		}
 		if call.dropped(ctx, err, attempted) {
 			err = call.droppedError(err, "during "+name)
@@ -583,6 +613,10 @@ func (e *engine) settle(result completion) error {
 	}
 	delete(e.ops, result.id)
 	op.cancel()
+	if op.exec.ended {
+		e.abandon(op.exec, []string{result.id}, nil)
+		return nil
+	}
 	e.results[result.id] = result
 	defer delete(e.results, result.id)
 	return e.enter(op.exec, func() error { return e.callHook(e.hooks.settle, result.id) })
@@ -594,6 +628,9 @@ func (e *engine) subscribe(arguments []jsc.Value) (any, error) {
 		return nil, err
 	}
 	id, kind, encoded := values[0], values[1], values[2]
+	if e.current.ended {
+		return nil, nil
+	}
 	var args []json.RawMessage
 	if err = json.Unmarshal([]byte(encoded), &args); err != nil {
 		return nil, E.Cause(err, "decode the arguments of ", kind)
@@ -862,7 +899,9 @@ func digestOf(algorithm string, data []byte) ([]byte, error) {
 	return nil, E.New("unknown digest ", algorithm)
 }
 
-func (e *engine) schedule(interval bool) jsc.Function {
+// schedule makes setTimeout or setInterval; a quiet timer is the runtime's own, which the
+// script did not leave pending when it ends before it.
+func (e *engine) schedule(interval, quiet bool) jsc.Function {
 	return func(arguments []jsc.Value) (any, error) {
 		if len(arguments) == 0 || !arguments[0].IsFunction() {
 			return nil, E.New("the callback is not a function")
@@ -879,12 +918,15 @@ func (e *engine) schedule(interval bool) jsc.Function {
 			delay = max(delay, 4*time.Millisecond)
 		}
 		rest := arguments[min(len(arguments), 2):]
+		e.sequence++
+		if e.current.ended {
+			return e.sequence, nil
+		}
 		arguments[0].Protect()
 		for _, argument := range rest {
 			argument.Protect()
 		}
-		e.sequence++
-		e.timers = append(e.timers, &timer{id: e.sequence, at: time.Now().Add(delay), delay: delay, interval: interval, nesting: nesting, callback: arguments[0], arguments: rest, exec: e.current})
+		e.timers = append(e.timers, &timer{id: e.sequence, at: time.Now().Add(delay), delay: delay, interval: interval, quiet: quiet, nesting: nesting, callback: arguments[0], arguments: rest, exec: e.current})
 		return e.sequence, nil
 	}
 }

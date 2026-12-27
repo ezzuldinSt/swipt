@@ -1,5 +1,6 @@
 import type { CallOptions, ObservableState, Point, Rect } from "./index";
 import type { AccessibilityElement } from "./accessibility";
+import type { TapElementOptions, TapResult } from "./accessibility";
 import type { FileHandle } from "./file-system";
 import type { ImageDifference, RasterImage } from "./image";
 
@@ -185,6 +186,63 @@ export declare function locate(
   target: string | RegExp,
   options?: LocateOptions,
 ): Promise<Located | null>;
+/** One thing on the screen a tap can aim at, numbered in reading order. */
+export interface ScreenMark {
+  /** The number drawn on the image, from 1. */
+  readonly id: number;
+  /** "accessibility" for an element of the front app, "text" for a line read off the frame. */
+  readonly source: "accessibility" | "text";
+  readonly role: string;
+  /** The element's label, else its value or placeholder; the line for text read off the frame. */
+  readonly text: string;
+  /** The part of it that shows on the screen. */
+  readonly frame: Rect;
+  /** Where a tap reaches it. */
+  readonly point: Point;
+  readonly element?: AccessibilityElement;
+}
+
+export interface ScreenMarks {
+  /** The front app's bundle identifier. */
+  readonly app: string;
+  /** The screen with every mark's outline and number drawn on it. */
+  readonly image: RasterImage;
+  readonly marks: readonly ScreenMark[];
+  /** Set when the screen has more than `limit` marks, of which the first in reading order are kept. */
+  readonly truncated?: true;
+  /** The mark of a number; a RangeError for a number that is not on the image. */
+  get(id: number): ScreenMark;
+  /** Taps a mark: its element as accessibility.tap does, with the effect verified, or the point of text read off the frame. */
+  tap(id: number, options?: TapElementOptions): Promise<TapResult>;
+  /** One line a mark: `#3 button "Wi-Fi" value="On" [16,214,408,44]`. */
+  toString(): string;
+}
+
+export interface MarksOptions extends CallOptions {
+  /** Also reads the text of the frame and marks the lines no element covers. On by itself when accessibility finds fewer than three marks, as in a game or on a canvas. */
+  readonly text?: boolean;
+  /** Only what lies in this part of the screen. */
+  readonly region?: Rect;
+  /** The most marks, 150 by default and at most 400. */
+  readonly limit?: number;
+  /** The size of the image, from above 0 to 1: 0.5 is enough to read the numbers and a quarter of the pixels. */
+  readonly scale?: number;
+}
+
+/**
+ * The screen as numbered marks: every control and cell of the front app that shows, the text
+ * and images that stand alone, and what SpringBoard shows over the app, each with an outline
+ * and a number on the image. One call answers what a snapshot and a screenshot answer between
+ * them, with the two already matched, so that "tap the third one" is `marks.tap(3)`. The keys
+ * of the keyboard are left out: input.type writes text.
+ *
+ * @example
+ * const marks = await screen.marks({ scale: 0.5 });
+ * show(marks.image);
+ * console.log(String(marks));
+ * await marks.tap(7);
+ */
+export declare function marks(options?: MarksOptions): Promise<ScreenMarks>;
 export declare const frames: ObservableState<RasterImage>;
 export declare function waitFor(
   predicate: (frame: RasterImage) => boolean | Promise<boolean>,

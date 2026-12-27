@@ -536,8 +536,10 @@ export class ScreenRecording implements ScreenRecordingInterface {
         folded.push({ ...entry, count: 1 });
       }
     }
-    const width = Math.max(
-      ...folded.map((entry) => String(Math.round(entry.time)).length),
+    const width = folded.reduce(
+      (widest, entry) =>
+        Math.max(widest, String(Math.round(entry.time)).length),
+      0,
     );
     return folded
       .map((entry) => {

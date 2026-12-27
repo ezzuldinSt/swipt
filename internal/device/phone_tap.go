@@ -116,17 +116,12 @@ func (p *Phone) aimed(ctx context.Context, ref string, timeout time.Duration, na
 	if err != nil {
 		return Aim{}, err
 	}
-	grant, err := p.connection.input.acquire(ctx, c)
-	if err != nil {
-		return Aim{}, err
-	}
-	defer grant.release()
 	pushes, unsubscribe := c.events.subscribe(func(event Event) bool {
 		return event.Kind == EventAccessibility && event.Notification == notificationAlert
 	})
 	defer unsubscribe()
 	started := time.Now()
-	s := &axSession{phone: p, conn: c, geometry: geometry, grant: grant, settled: started.Add(animationLimit), steadyUntil: started.Add(steadyLimit), retry: retry}
+	s := &axSession{phone: p, conn: c, geometry: geometry, settled: started.Add(animationLimit), steadyUntil: started.Add(steadyLimit), retry: retry}
 	var deadline time.Time
 	if timeout >= 0 {
 		deadline = started.Add(timeout)
@@ -147,6 +142,15 @@ func (p *Phone) aimed(ctx context.Context, ref string, timeout time.Duration, na
 	var covered time.Time
 	for attempt := 1; ; attempt++ {
 		var pending string
+		// The device's input is held from the aim to the touch, so that nothing else moves
+		// the screen between them, and given back for the wait until the next try: a tap that
+		// waits for an element behind an alert must not keep everyone else, the person at the
+		// viewer among them, from the input that would dismiss it.
+		grant, err := p.connection.input.acquire(ctx, c)
+		if err != nil {
+			return s.target, err
+		}
+		s.grant = grant
 		err = c.ax.do(ctx, true, 0, func(ctx context.Context, client *accessibility.RemoteClient) error {
 			s.client = client
 			node, err := p.element(c, ref)
@@ -161,6 +165,7 @@ func (p *Phone) aimed(ctx context.Context, ref string, timeout time.Duration, na
 			s.target.Point = at
 			return act(ctx, s, node, at)
 		})
+		grant.release()
 		if errors.Is(err, ErrNotAnswering) {
 			pending, err = err.Error(), nil
 		}
@@ -281,7 +286,7 @@ func (s *axSession) aim(ctx context.Context, target *PhoneNode) (Point, string, 
 	if risky := riskyWord(attributes.Value); risky != "" {
 		s.target.Risky = risky
 	}
-	s.target.mark = Mark{element: &attributes.Value, front: target.model.Root.AX.Ref.PID, generation: target.model.generation, latency: answered}
+	s.target.mark = Mark{element: &attributes.Value, front: s.conn.frontProcess(target.model), generation: target.model.generation, latency: answered}
 	if animating.Code == 0 && animating.Value && time.Now().Before(s.settled) {
 		s.animating = true
 		return Point{}, name + " is animating", nil

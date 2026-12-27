@@ -14,6 +14,7 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/swipt-automation/swipt/internal/coredevice/accessibility"
 	"github.com/swipt-automation/swipt/internal/device"
+	"github.com/swipt-automation/swipt/internal/jsc"
 )
 
 type operation struct {
@@ -32,6 +33,17 @@ func (o *operation) record(aim device.Aim, arguments ...json.RawMessage) {
 
 type operationFunc func(ctx context.Context, call *operation) (any, error)
 
+// guarded runs an operation and answers a panic in it as the operation's error. Operations
+// run on goroutines of their own, where a panic nothing recovers ends the whole process: every
+// session's state and the connection to the device, for a fault in one call.
+func guarded(run operationFunc, ctx context.Context, call *operation) (any, error) {
+	value, err := jsc.Guard(func() (any, error) { return run(ctx, call) })
+	if fault, isFault := errors.AsType[*jsc.Fault](err); isFault {
+		return nil, E.New("internal error in ", call.name, ": ", fault.Value)
+	}
+	return value, err
+}
+
 var operations map[string]operationFunc
 
 func init() {
@@ -47,6 +59,8 @@ func init() {
 		"device.installedApplications": deviceApps,
 		"device.applicationIcon":       deviceAppIcon,
 		"device.launchApplication":     screenAction(deviceLaunch),
+		"device.runningApplications":   deviceRunning,
+		"device.terminateApplication":  deviceTerminate,
 		"device.pasteboard":            deviceClipboard,
 		"device.setPasteboard":         deviceSetClipboard,
 		"device.setSimulatedLocation":  deviceSetLocation,
@@ -56,6 +70,7 @@ func init() {
 		"input.pinch":                  screenAction(devicePinch),
 		"input.touch":                  screenAction(deviceTouch),
 		"input.pressKey":               screenAction(devicePressKey),
+		"input.type":                   screenAction(deviceType),
 		"input.button":                 screenAction(deviceButton),
 		"accessibility.snapshot":       uiSnapshot,
 		"accessibility.find":           uiFind,
@@ -206,26 +221,35 @@ func FailureOf(err error) string {
 		Name    string `json:"name"`
 		Message string `json:"message"`
 	}
-	out := failure{Name: "Error", Message: Message(err)}
+	out := failure{Name: NameOf(err), Message: Message(err)}
+	data, _ := json.Marshal(out)
+	return string(data)
+}
+
+// NameOf is the name of the error a script sees for a failure.
+func NameOf(err error) string {
 	scripted, isScripted := errors.AsType[*Failure](err)
 	switch {
 	case isScripted && scripted.Name != "":
-		out.Name = scripted.Name
+		return scripted.Name
 	case E.IsMulti(err, device.ErrDisconnected, device.ErrUnavailable, device.ErrLocked, device.ErrStalled, device.ErrNotAnswering, accessibility.ErrStalled):
-		out.Name = "UnavailableError"
+		return "UnavailableError"
+	// A request that failed on the network is a TypeError, as fetch tells every such
+	// failure, also when what failed was a connection that took too long.
+	case errors.Is(err, errNetwork):
+		return "TypeError"
 	case E.IsMulti(err, context.DeadlineExceeded, device.ErrTimeout):
-		out.Name = "TimeoutError"
+		return "TimeoutError"
 	case errors.Is(err, ErrDismissed), E.IsCanceled(err):
-		out.Name = "AbortError"
-	case E.IsMulti(err, ErrInvalid, errNetwork):
-		out.Name = "TypeError"
+		return "AbortError"
+	case errors.Is(err, ErrInvalid):
+		return "TypeError"
 	case E.IsMulti(err, ErrNotFound, device.ErrNotFound, accessibility.ErrGone):
-		out.Name = "NotFoundError"
+		return "NotFoundError"
 	case errors.Is(err, ErrNotAllowed):
-		out.Name = "NotAllowedError"
+		return "NotAllowedError"
 	}
-	data, _ := json.Marshal(out)
-	return string(data)
+	return "Error"
 }
 
 type Frame struct {
@@ -503,6 +527,67 @@ func devicePressKey(ctx context.Context, phone *device.Phone, call *operation) e
 	return phone.Key(ctx, combo)
 }
 
+// deviceType puts text into what has the keyboard's focus: key by key on the hardware keyboard,
+// or, for text the keys cannot write, through the pasteboard and the paste shortcut.
+func deviceType(ctx context.Context, phone *device.Phone, call *operation) error {
+	var text string
+	var options struct {
+		Method string `json:"method"`
+	}
+	if err := call.decode(1, &text, &strict{&options}); err != nil {
+		return err
+	}
+	switch options.Method {
+	case "", "keys":
+		return phone.Type(ctx, text)
+	case "paste":
+		if text == "" {
+			return nil
+		}
+		if err := phone.SetClipboard(ctx, &text); err != nil {
+			return err
+		}
+		return phone.Key(ctx, "cmd+v")
+	}
+	return E.Cause1(ErrInvalid, E.New("method is \"keys\" or \"paste\""))
+}
+
+func deviceRunning(ctx context.Context, call *operation) (any, error) {
+	if err := call.decode(0); err != nil {
+		return nil, err
+	}
+	phone, err := call.phone()
+	if err != nil {
+		return nil, err
+	}
+	running, err := phone.RunningApps(ctx)
+	if err != nil {
+		return nil, err
+	}
+	type runningApp struct {
+		BundleID string   `json:"bundleId"`
+		Name     string   `json:"name"`
+		PIDs     []uint64 `json:"pids"`
+	}
+	out := make([]runningApp, len(running))
+	for index, it := range running {
+		out[index] = runningApp{BundleID: it.BundleID, Name: it.Name, PIDs: it.PIDs}
+	}
+	return out, nil
+}
+
+func deviceTerminate(ctx context.Context, call *operation) (any, error) {
+	var bundleID string
+	if err := call.decode(1, &bundleID); err != nil {
+		return nil, err
+	}
+	phone, err := call.phone()
+	if err != nil {
+		return nil, err
+	}
+	return phone.Terminate(ctx, bundleID)
+}
+
 func deviceButton(ctx context.Context, phone *device.Phone, call *operation) error {
 	var name string
 	if err := call.decode(1, &name); err != nil {
@@ -615,6 +700,10 @@ func uiSnapshot(ctx context.Context, call *operation) (any, error) {
 
 type findOptions struct {
 	Depth *int64 `json:"depth"`
+	// Fresh reads the screen anew where a tree kept from an earlier read would answer.
+	Fresh bool `json:"fresh"`
+	// Replaces is the snapshot of the same search's read before, which is let go.
+	Replaces string `json:"replaces"`
 }
 
 func uiFind(ctx context.Context, call *operation) (any, error) {
@@ -635,7 +724,14 @@ func uiFind(ctx context.Context, call *operation) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	view, seen, err := phone.Find(ctx, selectors, depthOf(options.Depth))
+	if options.Replaces != "" {
+		call.engine.snapshots.drop(options.Replaces)
+	}
+	find := phone.Find
+	if options.Fresh {
+		find = phone.FindFresh
+	}
+	view, seen, err := find(ctx, selectors, depthOf(options.Depth))
 	if errors.Is(err, device.ErrNotAnswering) {
 		return map[string]any{"snapshot": nil, "seen": seen, "failure": FailureOf(err)}, nil
 	}

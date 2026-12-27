@@ -1,8 +1,17 @@
-import { find, perform, setText, snapshot, tap } from "./accessibility";
+import {
+  find,
+  perform,
+  scroll,
+  setText,
+  snapshot,
+  tap,
+  waitFor as waitForElement,
+} from "./accessibility";
 import * as deviceModule from "./device";
 import { decode, handleOf, RasterImage } from "./image";
 import * as inputModule from "./input";
 import { locate } from "./locate";
+import { marks } from "./marks";
 import {
   find as findOnScreen,
   frames,
@@ -17,7 +26,9 @@ import {
 export const accessibility = Object.freeze({
   snapshot,
   find,
+  waitFor: waitForElement,
   tap,
+  scroll,
   setText,
   perform,
 });
@@ -27,6 +38,7 @@ export const screen = Object.freeze({
   screenshot,
   find: findOnScreen,
   locate,
+  marks,
   frames,
   waitFor,
   waitForChange,

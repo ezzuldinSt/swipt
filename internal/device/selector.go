@@ -123,6 +123,10 @@ func parseField(name string, value json.RawMessage) (selectorField, error) {
 			Ref *string `json:"$element"`
 		}
 		if json.Unmarshal(value, &element) == nil && element.Ref != nil {
+			// An empty reference would read as no relation at all further on.
+			if *element.Ref == "" {
+				return field, selectorError(name, " takes an element of a snapshot or a selector")
+			}
 			field.element = *element.Ref
 			return field, nil
 		}
@@ -170,14 +174,32 @@ func parseText(name string, value json.RawMessage) (*textMatch, error) {
 	return match, nil
 }
 
+// scriptSpaces is what JavaScript's \s matches (ECMA-262 WhiteSpace and LineTerminator), as the
+// inside of a character class; Go's \s is the six ASCII ones.
+const scriptSpaces = `\t\n\v\f\r \x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}\x{feff}`
+
+// compileScript writes a JavaScript regular expression as a Go one that matches the same, or
+// fails where the two would differ, which leaves the matching to the script's own engine.
+//
+// CompileScript is the same for the other searches a script gives a regular expression to.
+func CompileScript(source, flags string) (*regexp.Regexp, error) {
+	return compileScript(source, flags)
+}
+
 func compileScript(source, flags string) (*regexp.Regexp, error) {
 	var out strings.Builder
 	var modes strings.Builder
+	unicodeSets := false
 	for _, flag := range flags {
 		switch flag {
 		case 'i', 'm', 's':
 			modes.WriteRune(flag)
-		case 'g', 'y', 'd', 'u', 'v':
+		case 'u', 'v':
+			unicodeSets = true
+		case 'g', 'd':
+		case 'y':
+			// Sticky anchors the match at the start, which no flag of Go's does.
+			return nil, E.New("the sticky flag is the script's to apply")
 		default:
 			return nil, E.New("unknown flag ", string(flag))
 		}
@@ -186,19 +208,40 @@ func compileScript(source, flags string) (*regexp.Regexp, error) {
 		out.WriteString("(?" + modes.String() + ")")
 	}
 	runes := []rune(source)
+	inClass := false
 	for index := 0; index < len(runes); index++ {
 		r := runes[index]
 		if r != '\\' || index+1 >= len(runes) {
-			if r == '[' && index+2 < len(runes) && runes[index+1] == '^' && runes[index+2] == ']' {
+			if r == '[' && !inClass && index+2 < len(runes) && runes[index+1] == '^' && runes[index+2] == ']' {
 				out.WriteString(`[\x{0}-\x{10FFFF}]`)
 				index += 2
 				continue
+			}
+			switch {
+			case r == '[' && !inClass:
+				inClass = true
+			case r == ']' && inClass:
+				inClass = false
 			}
 			out.WriteRune(r)
 			continue
 		}
 		next := runes[index+1]
 		switch {
+		case next == 's' && inClass:
+			out.WriteString(scriptSpaces)
+			index++
+		case next == 's':
+			out.WriteString("[" + scriptSpaces + "]")
+			index++
+		case next == 'S' && !inClass:
+			out.WriteString("[^" + scriptSpaces + "]")
+			index++
+		case next == 'S':
+			return nil, E.New(`\S within a class is the script's to match`)
+		// Escapes Go gives a meaning of its own, where JavaScript reads the letter itself.
+		case strings.ContainsRune("AzZQEaCG", next), (next == 'p' || next == 'P') && !unicodeSets:
+			return nil, E.New(`\`, string(next), " reads differently in JavaScript")
 		case next == 'u' && index+2 < len(runes) && runes[index+2] == '{':
 			end := slices.Index(runes[index+3:], '}')
 			if end < 0 {
@@ -502,6 +545,7 @@ func selectElements(elements []*ViewElement, selector *Selector, universe []*Vie
 			matches[element] = true
 		}
 	}
+	found = slices.DeleteFunc(found, wrappers(found, matches))
 	found = slices.DeleteFunc(found, func(element *ViewElement) bool { return repeatsAncestor(element, matches) })
 	if selector.index == nil {
 		return found, nil
@@ -579,6 +623,9 @@ func (f selectorField) check(universe []*ViewElement, callbacks Callbacks) (func
 		}, nil
 	case f.text == nil:
 		index := slices.Index(flagFields, f.name)
+		if index < 0 {
+			return nil, selectorError(f.name, " is not a flag of an element")
+		}
 		return func(element *ViewElement) (bool, error) { return lineFlags[index].set(element) == f.flag, nil }, nil
 	}
 	return func(element *ViewElement) (bool, error) {
@@ -588,6 +635,33 @@ func (f selectorField) check(universe []*ViewElement, callbacks Callbacks) (func
 		}
 		return f.text.match(plainText(text), callbacks)
 	}, nil
+}
+
+// wrappers tells the matches that only wrap another match of the same role, and takes them out
+// of matches: a search bar holds the field that has the text and the focus in an element of the
+// role and frame of the field, but without either, and answered for it as empty (Settings on
+// iPhone18,2, iOS 27.0.1 24A446). shape leaves the same ones out of a tree.
+func wrappers(found []*ViewElement, matches map[*ViewElement]bool) func(*ViewElement) bool {
+	held := make(map[*ViewElement][]*ViewElement)
+	for _, element := range found {
+		for ancestor := element.parent; ancestor != nil; ancestor = ancestor.parent {
+			if matches[ancestor] && ancestor.Role == element.Role {
+				held[ancestor] = append(held[ancestor], element)
+				break
+			}
+		}
+	}
+	wraps := make(map[*ViewElement]bool)
+	for element, inner := range held {
+		if len(inner) == 1 && element.node != nil && !element.node.AX.AccessibilityElement &&
+			(element.Label == "" || sameText(element.Label, inner[0].Label)) && !adds(element, inner[0]) {
+			wraps[element] = true
+		}
+	}
+	for element := range wraps {
+		delete(matches, element)
+	}
+	return func(element *ViewElement) bool { return wraps[element] }
 }
 
 func repeatsAncestor(element *ViewElement, matches map[*ViewElement]bool) bool {

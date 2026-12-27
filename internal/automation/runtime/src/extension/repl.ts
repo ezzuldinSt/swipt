@@ -19,7 +19,15 @@ const outcome = (value: unknown): string => {
   if (value instanceof RasterImage) {
     return JSON.stringify({ image: native.put(handleOf(value).showBytes()) });
   }
-  return `{"text":${JSON.stringify(inspect(value))},"json":${jsonOf(value)}}`;
+  // The script has run by now: a value that cannot be shown is told as that,
+  // not as a failure of the script, which a caller would run again.
+  let text: string;
+  try {
+    text = inspect(value);
+  } catch (error) {
+    text = `<a value that cannot be shown: ${String((error as Error)?.message ?? error)}>`;
+  }
+  return `{"text":${JSON.stringify(text)},"json":${jsonOf(value)}}`;
 };
 
 export const replGlobals = () => {
@@ -71,6 +79,26 @@ const load = (specifier: string, name?: string): unknown => {
 const dynamicImport = async (specifier: unknown): Promise<unknown> =>
   load(String(specifier));
 
+// A script's variables outlive it, so one called screen or image takes the
+// place of the SDK's for the rest of the session. That may be meant, as an
+// image shown by the next script; it is told once, since the failure it
+// leads to later, "screen.find is not a function", does not say why.
+const replaced = new Set<string>();
+const tellReplaced = () => {
+  for (const [name, value] of Object.entries(replGlobals())) {
+    if (
+      !replaced.has(name) &&
+      name !== "dataDirectory" &&
+      (globalThis as Record<string, unknown>)[name] !== value
+    ) {
+      replaced.add(name);
+      console.warn(
+        `the variable ${name} stands in place of the SDK's ${name} in the scripts after this one, until the session is reset; give it another name to keep both`,
+      );
+    }
+  }
+};
+
 export function launch(
   script: (
     staticImport: typeof load,
@@ -90,7 +118,10 @@ export function launch(
     enumerable: false,
   });
   void script(load, dynamicImport)
-    .then((value) => (program ? "" : outcome(value)))
+    .then((value) => {
+      tellReplaced();
+      return program ? "" : outcome(value);
+    })
     .then(
       (output) => native.finish("", output, id),
       (error) => native.finish(failureOf(error), "", id),

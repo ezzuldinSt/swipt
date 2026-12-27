@@ -19,6 +19,13 @@ var riskyWords = []string{
 	"delete", "remove", "erase", "reset", "wipe", "discard", "trash", "clear", "forget", "restore", "install", "uninstall",
 	"confirm", "allow", "approve", "accept", "agree", "submit", "publish", "post", "share", "reply", "upload",
 	"call", "dial", "facetime", "block", "report", "sign out", "log out", "sign off", "shut down", "restart", "power off",
+	"signout", "logout", "signoff", "log off", "logoff", "check out", "sending", "sell", "withdraw", "trade", "bid", "redeem",
+	"book", "reserve", "follow", "unfollow", "unfriend", "leave", "deactivate",
+	// The same in Arabic, as iOS and apps label them.
+	"إرسال", "أرسل", "ارسال", "دفع", "ادفع", "شراء", "اشتر", "اشتري", "طلب", "اطلب", "اشتراك", "تبرع", "تحويل", "سحب", "بيع",
+	"حذف", "احذف", "إزالة", "ازالة", "مسح", "تجاهل", "إعادة تعيين", "تثبيت", "إلغاء التثبيت",
+	"تأكيد", "سماح", "السماح", "موافقة", "موافق", "أوافق", "قبول", "نشر", "مشاركة", "رد", "رفع",
+	"اتصال", "اتصل", "حظر", "إبلاغ", "الإبلاغ", "تسجيل الخروج", "إيقاف التشغيل", "إعادة التشغيل", "حجز", "احجز", "متابعة", "إلغاء المتابعة", "مغادرة",
 }
 
 // riskyWord answers the risky word or phrase of the element's label or

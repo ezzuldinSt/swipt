@@ -349,6 +349,8 @@ type PhoneModel struct {
 	read       SnapshotOptions
 	// animating is set when UIView animations ran as the tree was read.
 	animating bool
+	// took is how long the read ran once its turn on the accessibility worker came.
+	took time.Duration
 }
 
 func (m *PhoneModel) Node(ref accessibility.ElementRef) *PhoneNode {
@@ -557,6 +559,7 @@ func (p *Phone) model(c *conn, geometry phoneGeometry, screen *accessibility.Scr
 	model.generation = c.ax.current()
 	model.animating = screen.Animating
 	model.read = read
+	model.took = time.Since(started)
 	root := "the application"
 	if base != nil {
 		root = "element " + refText(base.AX.Ref)

@@ -58,6 +58,19 @@ export declare function pressKey(
   combination: KeyCombination,
   options?: CallOptions,
 ): Promise<void>;
+/**
+ * Writes text into what has the keyboard's focus. "keys", the default, presses the keys of a
+ * hardware keyboard one after another: the printable ASCII characters, tab and newline (as
+ * Return), at most 4000 of them, read by iOS in the language of the active keyboard, so they
+ * come out as written while that is a Latin one. "paste" writes any text at once: it puts the
+ * text on the device's pasteboard, replacing what was there, and presses cmd+V. Tap the field
+ * first; accessibility.setText replaces a field's whole text without the keyboard. The app shows
+ * the text a moment after this resolves: accessibility.waitFor the field's value to read it.
+ */
+export declare function type(
+  text: string,
+  options?: CallOptions & { readonly method?: "keys" | "paste" },
+): Promise<void>;
 export declare function pressHome(options?: CallOptions): Promise<void>;
 export declare function openAppSwitcher(options?: CallOptions): Promise<void>;
 export declare function pressPower(options?: CallOptions): Promise<void>;

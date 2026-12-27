@@ -32,6 +32,7 @@ export interface Native {
   ): { elements?: Raw[]; failure?: string; thrown?: boolean };
   preferredLocalizations(localizations: string): string[];
   locate(line: number, column: number): Position | undefined;
+  // A failed call answers an object with the failure alone.
   sqlite(request: string): unknown;
   encodeText(text: string): Uint8Array;
   decodeText(data: Uint8Array, fatal: number): string | number;
@@ -48,6 +49,9 @@ export interface Native {
     timeout: number,
     ...args: unknown[]
   ): number;
+  // setTimeout for the runtime's own timers, which the warning of timers a
+  // script left pending does not count.
+  setQuietTimeout?(callback: () => void, timeout: number): number;
   setInterval(
     callback: (...args: unknown[]) => void,
     timeout: number,

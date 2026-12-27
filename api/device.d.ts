@@ -24,6 +24,13 @@ export interface InstalledApplication {
   readonly build?: string;
 }
 
+export interface RunningApplication {
+  readonly bundleId: string;
+  readonly name: string;
+  /** The processes of its bundle: its own first, then those of its extensions. */
+  readonly pids: readonly number[];
+}
+
 export interface ApplicationStateEvent {
   readonly type: "launch" | "foreground" | "background";
   readonly bundleId: string;
@@ -157,6 +164,18 @@ export declare function installApplication(
   file: FileHandle | string,
   options?: InstallOptions,
 ): Promise<InstalledApplication>;
+/** The installed apps that have a process now, in the front or behind it, by bundle identifier. */
+export declare function runningApplications(
+  options?: CallOptions,
+): Promise<RunningApplication[]>;
+/**
+ * Ends an app's processes, as a swipe up in the app switcher does, and waits until they are
+ * gone; its next launch starts it afresh. Answers whether it was running. SpringBoard is refused.
+ */
+export declare function terminateApplication(
+  bundleId: string,
+  options?: CallOptions,
+): Promise<boolean>;
 /** Removes an app and its data. */
 export declare function uninstallApplication(
   bundleId: string,

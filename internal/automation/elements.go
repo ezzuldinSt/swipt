@@ -41,6 +41,19 @@ func (s *snapshotStore) keep(view *device.View) snapshot {
 	return snapshot{ID: id, View: view}
 }
 
+// drop lets go of a snapshot no script holds.
+func (s *snapshotStore) drop(id string) {
+	s.access.Lock()
+	defer s.access.Unlock()
+	if _, found := s.views[id]; !found {
+		return
+	}
+	delete(s.views, id)
+	if index := slices.Index(s.order, id); index >= 0 {
+		s.order = slices.Delete(s.order, index, index+1)
+	}
+}
+
 func (s *snapshotStore) get(id string) (*device.View, error) {
 	s.access.Lock()
 	defer s.access.Unlock()

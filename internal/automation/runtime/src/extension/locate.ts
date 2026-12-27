@@ -22,7 +22,10 @@ interface Token {
 }
 
 const tokens = (text: string): Token[] =>
-  [...text.matchAll(/[\p{L}\p{N}]+/gu)].map((match) => ({
+  // Marks belong to the letter before them: without them, words of scripts
+  // that write their vowels as marks, as Thai and Devanagari do, compared as
+  // equal when only their vowels differ.
+  [...text.matchAll(/[\p{L}\p{N}\p{M}]+/gu)].map((match) => ({
     text: match[0].toLowerCase(),
     start: match.index,
     end: match.index + match[0].length,
@@ -217,8 +220,10 @@ export const locate = async (
   const snapshot = found.snapshot === null ? null : snapshotOf(found.snapshot);
   for (const [index, selector] of selectors.entries()) {
     const element = snapshot === null ? null : pick(snapshot, selector, "best");
+    // The threshold is the lowest score answered, whatever found the text.
     if (
       element !== null &&
+      (accessibilityScores[index] ?? 1) >= threshold &&
       inside(element.point) &&
       element.frame !== undefined
     ) {

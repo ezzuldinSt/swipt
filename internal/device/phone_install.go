@@ -82,13 +82,15 @@ func (p *Phone) Install(ctx context.Context, archive io.ReaderAt, size int64, pr
 			progress(InstallProgress{Stage: StageUploading, Percent: percent})
 		}
 	}}
+	// Before the upload, which creates the file first: one cut short, as by a full device,
+	// must not leave its part in the staging directory.
+	defer func() { _ = files.Remove(staged) }()
 	if err = files.Upload(staged, source); err != nil {
 		if ctx.Err() != nil {
 			return info, ctx.Err()
 		}
 		return info, E.Cause(err, "upload the package")
 	}
-	defer func() { _ = files.Remove(staged) }()
 	proxy, err := c.device.DialShim(ctx, instproxy.RemoteService)
 	if err != nil {
 		return info, E.Cause(err, "connect to the installation proxy")

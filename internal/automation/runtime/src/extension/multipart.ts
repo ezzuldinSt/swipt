@@ -61,6 +61,20 @@ const parameter = (header: string, name: string): string | undefined => {
   return match[1] !== undefined ? match[1].replace(/\\(.)/g, "$1") : match[2];
 };
 
+// field reads a name of a part as it is written for forms (the multipart/form-data
+// encoding algorithm of HTML): a quote and line breaks as %22, %0D and %0A,
+// and a backslash as itself.
+const field = (header: string, name: string): string | undefined => {
+  const match = new RegExp(
+    `;\\s*${name}\\s*=\\s*(?:"([^"]*)"|([^;\\s]*))`,
+    "i",
+  ).exec(header);
+  return (match?.[1] ?? match?.[2])
+    ?.replace(/%0A/gi, "\n")
+    .replace(/%0D/gi, "\r")
+    .replace(/%22/g, '"');
+};
+
 const malformed = () =>
   new TypeError("the body is not valid multipart/form-data");
 
@@ -108,12 +122,12 @@ function parseMultipart(bytes: Uint8Array, contentType: string): FormData {
       throw malformed();
     }
     const disposition = headers.get("content-disposition") ?? "";
-    const name = parameter(disposition, "name");
+    const name = field(disposition, "name");
     if (!/^form-data\b/i.test(disposition) || name === undefined) {
       throw malformed();
     }
     const body = bytes.subarray(headerEnd + 4, end);
-    const filename = parameter(disposition, "filename");
+    const filename = field(disposition, "filename");
     if (filename === undefined) {
       form.append(name, decoder.decode(body));
     } else {

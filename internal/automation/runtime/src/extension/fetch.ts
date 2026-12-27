@@ -1394,6 +1394,14 @@ async function transmit(
     }
     throw error;
   }
+  // Aborted in the moment between the answer and here, the request rejects as
+  // one aborted before does, and lets go of the body no one will read.
+  if (signal?.aborted) {
+    if (fetched.body !== "") {
+      native.release(fetched.body);
+    }
+    throw signal.reason;
+  }
   const list = (fetched.headers ?? []).map(
     ([name, value]): [string, string] => [name.toLowerCase(), value],
   );

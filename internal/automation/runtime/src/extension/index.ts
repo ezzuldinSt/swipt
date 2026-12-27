@@ -1,4 +1,4 @@
-import { deliver, end, settle, sleep } from "./async";
+import { deliver, drop, end, settle, sleep } from "./async";
 import { console } from "./console";
 import { hooks } from "./extension";
 import { describe } from "./format";
@@ -23,6 +23,7 @@ export function install(binding: Native) {
   define({ sleep } satisfies Pick<typeof globalThis, "sleep">);
   return {
     settle,
+    drop,
     deliver,
     end,
     describe,

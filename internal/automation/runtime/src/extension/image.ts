@@ -45,10 +45,13 @@ export interface ImageHandle {
   invert(): ImageHandle;
   dilate(radius: number): ImageHandle;
   erode(radius: number): ImageHandle;
+  // Five numbers a mark: its frame and its number. Not on every engine.
+  annotate?(...marks: number[]): ImageHandle;
   showBytes(): Uint8Array;
 }
 
 const largestSide = 16384;
+const largestMarks = 400;
 const defaultTolerance = 16;
 
 export const graphicsNative = (): GraphicsNative => {
@@ -465,6 +468,33 @@ export class RasterImage implements RasterImageInterface {
 
   rotate(degrees: number): RasterImage {
     return new RasterImage(handleOf(this).rotate(finite(degrees, "degrees")));
+  }
+
+  annotate(
+    marks: readonly { readonly frame: Rect; readonly id: number }[],
+  ): RasterImage {
+    if (!Array.isArray(marks)) {
+      throw new TypeError("annotate takes an array of marks");
+    }
+    if (marks.length > largestMarks) {
+      throw new RangeError(`annotate draws at most ${largestMarks} marks`);
+    }
+    const numbers = marks.flatMap((mark, index) => {
+      // The marks of screen.marks() come with more than what is drawn of them.
+      const { frame, id } = (mark ?? {}) as { frame?: unknown; id?: unknown };
+      if (!Number.isInteger(id) || (id as number) < 0) {
+        throw new TypeError(`mark ${index}: id must be a whole number`);
+      }
+      return [...rectOf(frame, `the frame of mark ${index}`), id as number];
+    });
+    const handle = handleOf(this);
+    if (typeof handle.annotate !== "function") {
+      throw new DOMException(
+        "this engine does not draw marks yet",
+        "NotSupportedError",
+      );
+    }
+    return new RasterImage(handle.annotate(...numbers));
   }
 
   grayscale(): RasterImage {

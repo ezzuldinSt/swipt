@@ -1,7 +1,7 @@
 import type * as SQLite from "../shared/sqlite";
 import { invoke, stream } from "./async";
 import { chunk } from "./chunks";
-import { DOMException } from "./errors";
+import { DOMException, errorFrom } from "./errors";
 import { native } from "./native";
 
 let instance: ReturnType<typeof SQLite.createSQLite> | undefined;
@@ -17,7 +17,15 @@ let module:
 
 const created = () =>
   (instance ??= chunk("sqlite").createSQLite({
-    request: (call) => native.sqlite(JSON.stringify(call)),
+    request: (call) => {
+      const answer = native.sqlite(JSON.stringify(call));
+      const failure = (answer as { failure?: string } | null | undefined)
+        ?.failure;
+      if (typeof failure === "string") {
+        throw errorFrom(JSON.parse(failure));
+      }
+      return answer;
+    },
     requestAsync: (call) => invoke("sqlite", [call]),
     get defaultDirectory() {
       return native.dataDirectory;

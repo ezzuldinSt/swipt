@@ -39,6 +39,11 @@ type jsInput struct {
 	TimeoutMs float64 `json:"timeoutMs,omitempty" jsonschema:"Time limit in milliseconds"`
 }
 
+type jsAPIInput struct {
+	Modules []string `json:"modules,omitempty" jsonschema:"The sections to read, such as screen, sqlite, swiplet, app-intents, http, localization or web; an unknown name answers the list"`
+	All     bool     `json:"all,omitempty" jsonschema:"Every section: the whole of the declarations"`
+}
+
 func (s *Server) newMCP() (*mcp.Server, http.Handler) {
 	server := mcp.NewServer(&mcp.Implementation{Name: "swipt", Title: "Swipt", Version: serverVersion()}, &mcp.ServerOptions{
 		Tasks: &mcp.TaskOptions{CreateAfter: taskAfter},
@@ -50,13 +55,21 @@ func (s *Server) newMCP() (*mcp.Server, http.Handler) {
 		Meta:        mcp.Meta{"anthropic/alwaysLoad": true},
 	}, s.js)
 	mcp.AddTool(server, &mcp.Tool{
-		Name:        "js_api",
-		Title:       "Device JavaScript API",
-		Description: "TypeScript declarations of the js globals and modules",
+		Name:  "js_api",
+		Title: "Device JavaScript API",
+		Description: "TypeScript declarations of the js globals and modules. Without arguments: what a script that drives the device needs " +
+			"(the globals, accessibility, input, device, screen, image, file-system), a third of the whole; the rest by name in modules, or with all",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
 		Meta:        mcp.Meta{"anthropic/alwaysLoad": true},
-	}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
-		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: declarations.TypeScript}}}, nil, nil
+	}, func(_ context.Context, _ *mcp.CallToolRequest, input jsAPIInput) (*mcp.CallToolResult, any, error) {
+		if input.All {
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: declarations.TypeScript}}}, nil, nil
+		}
+		text, unknown := declarations.Select(input.Modules)
+		if len(unknown) > 0 {
+			return nil, nil, E.New("js_api has no ", strings.Join(unknown, ", "), "; its sections are ", strings.Join(declarations.Sections(), ", "))
+		}
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}}, nil, nil
 	})
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "js_reset",

@@ -255,6 +255,10 @@ func (c *sqliteConn) busy(stmt sqliteStmt) bool {
 	return C.sqlite3_stmt_busy(stmt) != 0
 }
 
+func (c *sqliteConn) readOnly(stmt sqliteStmt) bool {
+	return C.sqlite3_stmt_readonly(stmt) != 0
+}
+
 func (c *sqliteConn) step(stmt sqliteStmt) (bool, error) {
 	switch code := C.sqlite3_step(stmt); code {
 	case C.SQLITE_ROW:

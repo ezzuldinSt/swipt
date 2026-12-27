@@ -30,7 +30,7 @@ export interface Console {
   timeEnd(label?: string): void;
 }
 
-const specifiers = /%[sdifoOc]/g;
+const specifiers = /%[sdifoOc%]/g;
 
 const wide = new RegExp(
   "[\\u1100-\\u115f\\u231a\\u231b\\u2329\\u232a\\u23e9-\\u23ec\\u23f0\\u23f3\\u25fd\\u25fe\\u2614\\u2615\\u2648-\\u2653\\u267f\\u2693\\u26a1\\u26aa\\u26ab\\u26bd\\u26be\\u26c4\\u26c5\\u26ce\\u26d4\\u26ea\\u26f2\\u26f3\\u26f5\\u26fa\\u26fd\\u2705\\u270a\\u270b\\u2728\\u274c\\u274e\\u2753-\\u2755\\u2757\\u2795-\\u2797\\u27b0\\u27bf\\u2b1b\\u2b1c\\u2b50\\u2b55\\u2e80-\\u303e\\u3041-\\u33ff\\u3400-\\u4dbf\\u4e00-\\u9fff\\ua000-\\ua4cf\\ua960-\\ua97f\\uac00-\\ud7a3\\uf900-\\ufaff\\ufe10-\\ufe19\\ufe30-\\ufe6f\\uff00-\\uff60\\uffe0-\\uffe6\\u{16fe0}-\\u{1b2ff}\\u{1f004}\\u{1f0cf}\\u{1f18e}\\u{1f191}-\\u{1f19a}\\u{1f200}-\\u{1f251}\\u{1f300}-\\u{1f64f}\\u{1f680}-\\u{1f6ff}\\u{1f7e0}-\\u{1f7eb}\\u{1f90c}-\\u{1f9ff}\\u{1fa70}-\\u{1faff}\\u{20000}-\\u{3fffd}]",
@@ -67,7 +67,11 @@ const isObject = (value: unknown): value is object =>
 const render = (header: string[], rows: string[][]): string => {
   const widths = header.map(
     (name, column) =>
-      Math.max(widthOf(name), ...rows.map((row) => widthOf(row[column]))) + 2,
+      // Not Math.max of them all: a call takes only so many arguments.
+      rows.reduce(
+        (widest, row) => Math.max(widest, widthOf(row[column])),
+        widthOf(name),
+      ) + 2,
   );
   const line = (left: string, middle: string, right: string) =>
     left + widths.map((width) => "\u2500".repeat(width)).join(middle) + right;
@@ -133,7 +137,11 @@ export function createConsole(host: ConsoleHost): Console {
     }
     let index = 1;
     const target = args[0].replace(specifiers, (specifier) =>
-      index < args.length ? convert(specifier, args[index++]) : specifier,
+      specifier === "%%"
+        ? "%"
+        : index < args.length
+          ? convert(specifier, args[index++])
+          : specifier,
     );
     return [target, ...args.slice(index)];
   };

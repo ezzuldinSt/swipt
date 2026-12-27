@@ -150,13 +150,20 @@ export function snapshotOf(raw: RawSnapshot): AccessibilitySnapshot {
     AccessibilitySnapshot.prototype,
   ) as AccessibilitySnapshot;
   ids.set(snapshot, raw.id);
+  // The elements of the tree are kept by reference, so that what a search of
+  // the snapshot answers is the tree's own element, with its parent and its
+  // children: made anew for each match, it had neither.
+  const registry = new Map<string, AccessibilityElement>();
+  matches.set(snapshot, registry);
   Object.assign(snapshot, {
     app: raw.app,
     time: raw.time,
-    root: wrap(raw.root, undefined, snapshot),
+    root: wrap(raw.root, undefined, snapshot, registry),
   });
   if (raw.system !== undefined) {
-    Object.assign(snapshot, { system: wrap(raw.system, undefined, snapshot) });
+    Object.assign(snapshot, {
+      system: wrap(raw.system, undefined, snapshot, registry),
+    });
   }
   if (raw.truncated) {
     Object.assign(snapshot, { truncated: true });
@@ -254,10 +261,14 @@ export const encode = (selector: Selector): Encoded => {
   const convert = (value: unknown): unknown => {
     if (typeof value === "function") {
       holes.push((argument, home) => {
+        // The function is given the tree's own element where the snapshot
+        // has it: the copy the engine sends has no children and no parent.
+        const raw = JSON.parse(argument) as Raw;
         const element =
           home === undefined
             ? undefined
-            : wrap(JSON.parse(argument) as Raw, undefined, home, undefined);
+            : (matches.get(home)?.get(raw.ref) ??
+              wrap(raw, undefined, home, undefined));
         return (
           element !== undefined &&
           Boolean(
@@ -273,7 +284,18 @@ export const encode = (selector: Selector): Encoded => {
       );
     }
     const out: Record<string, unknown> = {};
-    for (const [key, field] of Object.entries(value)) {
+    const given = Object.entries(value);
+    // A field that is undefined is left out, as it is when the selector is
+    // written without it. Sent as null it matched nothing as a text and meant
+    // false as a flag. A selector with nothing but such fields would match
+    // every element, which no one means by it.
+    const fields = given.filter(([, field]) => field !== undefined);
+    if (given.length > 0 && fields.length === 0) {
+      throw new TypeError(
+        `every field of the selector is undefined: ${given.map(([key]) => key).join(", ")}`,
+      );
+    }
+    for (const [key, field] of fields) {
       if (field instanceof RegExp) {
         holes.push((text) => text.search(field) >= 0);
         out[key] = {
@@ -289,7 +311,7 @@ export const encode = (selector: Selector): Encoded => {
       } else if (relations.includes(key) && isSelector(field)) {
         out[key] = convert(field);
       } else {
-        out[key] = field === undefined ? null : field;
+        out[key] = field;
       }
     }
     return out;

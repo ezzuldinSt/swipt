@@ -71,8 +71,8 @@ type debugBreakpointInput struct {
 }
 
 type debugContinueInput struct {
-	Run    string  `json:"run,omitempty" jsonschema:"The run's identifier; the newest run when left out"`
-	WaitMs float64 `json:"waitMs,omitempty" jsonschema:"How long to wait for the next stop, in milliseconds (default 5000); 0 answers at once"`
+	Run    string   `json:"run,omitempty" jsonschema:"The run's identifier; the newest run when left out"`
+	WaitMs *float64 `json:"waitMs,omitempty" jsonschema:"How long to wait for the next stop, in milliseconds (default 5000); 0 answers at once"`
 }
 
 type debugStepInput struct {
@@ -349,6 +349,17 @@ func (s *Server) appOutput(ctx context.Context, req *mcp.CallToolRequest, input 
 			since = matched[limit-1].Sequence
 			matched = matched[:limit]
 		}
+		// The same for what an answer has room for: the newest were kept before and the
+		// oldest left out, with the next call told to read on from after the newest, so
+		// what was left out could not be read at all.
+		size := 0
+		for index, event := range matched {
+			if size += len(event.Line()) + 1; size > outputBytes && index > 0 {
+				since = matched[index-1].Sequence
+				matched = matched[:index]
+				break
+			}
+		}
 		return runAnswer(run, matched, dropped, since), nil, nil
 	})
 }
@@ -449,12 +460,18 @@ func (s *Server) debugBreakpoint(ctx context.Context, req *mcp.CallToolRequest, 
 // stopAnswer writes a stop, or that the process still runs. A stop at a source line shows
 // the variables in scope there too.
 func stopAnswer(ctx context.Context, run *devtools.Run, snapshot *debugger.Snapshot) *mcp.CallToolResult {
+	return threadAnswer(ctx, run, snapshot, 0)
+}
+
+// threadAnswer is stopAnswer for the stack of one thread, by its index; 0 is the stopped one.
+// The variables are that thread's: the stopped thread's were shown under any thread's stack.
+func threadAnswer(ctx context.Context, run *devtools.Run, snapshot *debugger.Snapshot, thread int) *mcp.CallToolResult {
 	if snapshot == nil {
 		return textResult(run.Status().Text() + "\nthe process is running; debug_continue waits for its next stop, debug_pause stops it")
 	}
 	text := strings.TrimRight(snapshot.Text(), "\n")
 	if snapshot.State == "stopped" && len(snapshot.Frames) > 0 && snapshot.Frames[0].Line != 0 {
-		if variables, err := run.Variables(ctx, 0, 0); err == nil {
+		if variables, err := run.Variables(ctx, thread, 0); err == nil {
 			text += "\nvariables:\n  " + strings.ReplaceAll(variables.Text(), "\n", "\n  ")
 		}
 	}
@@ -466,9 +483,10 @@ func (s *Server) debugContinue(ctx context.Context, req *mcp.CallToolRequest, in
 	if err != nil {
 		return nil, nil, err
 	}
+	// 0 answers at once, as the tool says; left out, the wait is the default.
 	wait := continueWait
-	if input.WaitMs != 0 {
-		if wait, err = waitOf(input.WaitMs, continueWait); err != nil {
+	if input.WaitMs != nil {
+		if wait, err = waitOf(*input.WaitMs, 0); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -526,7 +544,7 @@ func (s *Server) debugBacktrace(ctx context.Context, req *mcp.CallToolRequest, i
 		if err != nil {
 			return nil, nil, err
 		}
-		return stopAnswer(ctx, run, snapshot), nil, nil
+		return threadAnswer(ctx, run, snapshot, input.Thread), nil, nil
 	})
 }
 

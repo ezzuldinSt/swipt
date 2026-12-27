@@ -418,6 +418,9 @@ func (r *segmentReader) time100(sample int) int64 {
 // copying only that frame out of the decoder.
 func (r *segmentReader) decodeLocked(ctx context.Context, index, width, height, turns int) (*image.NRGBA, error) {
 	r.touchLocked()
+	// Again once done: the timer that fires while this still runs finds the reader in use and
+	// lets go of nothing, and with no timer after it the file and the decoder stayed open.
+	defer r.touchLocked()
 	if cached := r.cached; cached != nil && cached.index == index && cached.width == width && cached.height == height && cached.turns == turns {
 		return cached.pixels, nil
 	}

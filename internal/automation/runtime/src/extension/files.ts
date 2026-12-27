@@ -79,7 +79,7 @@ const rootPath = (root: Root): string => {
 
 const rootName = (root: Root): string => {
   if (isLocal(root)) {
-    return nameOf(rootPath(root));
+    return nameOf(slashed(rootPath(root)));
   }
   const { bundleId, documents } = containerOf(root);
   return documents ? "Documents" : bundleId;

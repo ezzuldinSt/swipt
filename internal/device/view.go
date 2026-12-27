@@ -164,7 +164,12 @@ func NewView(model *PhoneModel, raw bool) *View {
 		if raw {
 			return rawElement(root)
 		}
-		return shape(root, system)[0]
+		// shape answers a root whatever it holds; describe stands in should that ever fail,
+		// since nothing here recovers a panic.
+		if shaped := shape(root, system); len(shaped) > 0 {
+			return shaped[0]
+		}
+		return describe(root)
 	}
 	view := &View{
 		App: model.BundleID, Time: time.Now().UnixMilli(), Truncated: len(model.Truncated) > 0, Root: shapeRoot(model.Root, false),
@@ -340,7 +345,9 @@ func shape(node *PhoneNode, system bool) []*ViewElement {
 	if out.Truncated {
 		return []*ViewElement{out}
 	}
-	if elementType(ax.Type) == typeKeyboard && node.HasFrame() && !node.Shown() {
+	// A hidden keyboard is left out of a tree, but not as the root a read was asked for, as
+	// snapshot({ within }) of a keyboard that went away asks.
+	if !root && elementType(ax.Type) == typeKeyboard && node.HasFrame() && !node.Shown() {
 		return nil
 	}
 	var children []*ViewElement

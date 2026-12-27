@@ -173,7 +173,8 @@ export interface SQLiteBackupOptions {
 }
 
 export interface SQLiteProviderAssetSource {
-  assetId: number;
+  /** What requiring the database file returns, a file of assets, or a path in the assets directory. */
+  assetId: string | { readonly uri: string };
   forceOverwrite?: boolean;
 }
 

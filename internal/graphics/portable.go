@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	goimage "image"
 	"math"
 	"strconv"
@@ -15,6 +16,7 @@ import (
 
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/swipt-automation/swipt/internal/automation"
+	"github.com/swipt-automation/swipt/internal/device"
 	"github.com/swipt-automation/swipt/internal/graphics/feed"
 	"github.com/swipt-automation/swipt/internal/graphics/raster"
 	"github.com/swipt-automation/swipt/internal/graphics/recognize"
@@ -110,6 +112,7 @@ const bridge = `(native => {
 				invert: () => derive("invert"),
 				dilate: radius => derive("dilate", radius),
 				erode: radius => derive("erode", radius),
+				annotate: (...marks) => derive("annotate", ...marks),
 				showBytes: () => call("showBytes"),
 			};
 			break;
@@ -258,8 +261,13 @@ func (g *Graphics) Run(id uint64, callID int64, call *automation.GraphicsCall) (
 		err   error
 	}
 	done := make(chan outcome, 1)
+	kept := &keptObjects{engine: e}
 	go func() {
-		value, err := g.execute(ctx, e, it, call)
+		// A panic in a call would end the process, as nothing else recovers on this goroutine.
+		value, err := jsc.Guard(func() (any, error) { return g.execute(ctx, e, it, call, kept) })
+		if fault, isFault := errors.AsType[*jsc.Fault](err); isFault {
+			err = &raster.Error{Name: raster.NameError, Message: "graphics: internal error: " + fmt.Sprint(fault.Value)}
+		}
 		it.release()
 		done <- outcome{value, err}
 	}()
@@ -267,9 +275,16 @@ func (g *Graphics) Run(id uint64, callID int64, call *automation.GraphicsCall) (
 	select {
 	case result = <-done:
 	case <-ctx.Done():
+		// The call ends later, and what it answers then reaches no one: an image it kept for
+		// the script stayed for the session, and a recording it began kept recording.
+		go func() {
+			<-done
+			kept.drop()
+		}()
 		return nil, failureOf(&raster.Error{Name: raster.NameAbort, Message: "the operation was aborted"})
 	}
 	if result.err != nil {
+		kept.drop()
 		return nil, failureOf(result.err)
 	}
 	data, err := json.Marshal(result.value)
@@ -279,8 +294,8 @@ func (g *Graphics) Run(id uint64, callID int64, call *automation.GraphicsCall) (
 	return data, nil
 }
 
-func (g *Graphics) execute(ctx context.Context, e *engine, it *prepared, call *automation.GraphicsCall) (any, error) {
-	env := environment{engine: e, call: call, shots: g.shots}
+func (g *Graphics) execute(ctx context.Context, e *engine, it *prepared, call *automation.GraphicsCall, kept *keptObjects) (any, error) {
+	env := environment{engine: e, call: call, shots: g.shots, kept: kept}
 	if strings.HasPrefix(it.method, "screen.") {
 		if env.lease = g.lease(ctx); env.lease != nil {
 			defer env.lease.Release()
@@ -292,7 +307,7 @@ func (g *Graphics) execute(ctx context.Context, e *engine, it *prepared, call *a
 		if err != nil {
 			return nil, err
 		}
-		return raster.ImageResult{Image: e.keep(image)}, nil
+		return raster.ImageResult{Image: env.Keep(image)}, nil
 	case "text":
 		image, options, err := textCall(it)
 		if err != nil {
@@ -306,7 +321,7 @@ func (g *Graphics) execute(ctx context.Context, e *engine, it *prepared, call *a
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"lines": text.Lines, "text": e.keep(text)}, nil
+		return map[string]any{"lines": text.Lines, "text": env.Keep(text)}, nil
 	case "barcodes":
 		image, isImage := firstImage(it)
 		if !isImage {
@@ -528,6 +543,13 @@ func (e *engine) op(js *jsc.Context, arguments []jsc.Value) (any, error) {
 			return handle(it.Dilate(integer(0))), nil
 		case "erode":
 			return handle(it.Erode(integer(0))), nil
+		case "annotate":
+			// Five numbers a mark: its frame in the image's space, and its number.
+			marks := make([]raster.Mark, 0, len(numbers)/5)
+			for at := 0; at+5 <= len(numbers); at += 5 {
+				marks = append(marks, raster.Mark{Frame: raster.Rect{number(at), number(at + 1), number(at + 2), number(at + 3)}, Number: integer(at + 4)})
+			}
+			return handle(it.Annotate(marks)), nil
 		case "showBytes":
 			data, err := it.ShowBytes(context.Background())
 			if err != nil {
@@ -661,6 +683,38 @@ type environment struct {
 	call   *automation.GraphicsCall
 	lease  *feed.Lease
 	shots  *shotCache
+	kept   *keptObjects
+}
+
+// keptObjects are the objects one call keeps for the script it answers. They belong to the
+// call until the script has its answer, and are let go when it gets none.
+type keptObjects struct {
+	engine *engine
+	access sync.Mutex
+	ids    []int64
+}
+
+func (k *keptObjects) keep(object any) int64 {
+	id := k.engine.keep(object)
+	k.access.Lock()
+	k.ids = append(k.ids, id)
+	k.access.Unlock()
+	return id
+}
+
+func (k *keptObjects) drop() {
+	k.access.Lock()
+	ids := k.ids
+	k.ids = nil
+	k.access.Unlock()
+	for _, id := range ids {
+		switch object := k.engine.object(id).(type) {
+		case *raster.Image:
+			object.Release()
+		case *recordingSession:
+			object.abandon()
+		}
+	}
 }
 
 // Feed makes raster.Run read the screen calls from the live feed.
@@ -672,6 +726,9 @@ func (v environment) Feed() raster.Feed {
 }
 
 func (v environment) Keep(object any) int64 {
+	if v.kept != nil {
+		return v.kept.keep(object)
+	}
 	return v.engine.keep(object)
 }
 
@@ -792,7 +849,11 @@ func textCall(it *prepared) (*raster.Image, recognize.TextOptions, error) {
 // 15 MB of RGBA with the script's image.
 func recognizing(ctx context.Context, image *raster.Image, read func(recognize.Image) error) error {
 	return image.UsePixels(ctx, func(pixels goimage.Image) error {
-		return read(recognize.Image{Pixels: pixels, Scale: image.Scale(), Frame: image.Frame()})
+		return read(recognize.Image{
+			Pixels: pixels, Scale: image.Scale(), Frame: image.Frame(),
+			Place:  func(x, y float64) [2]float64 { return image.ToSpace(raster.Point{x, y}) },
+			Region: func(rect [4]float64) (goimage.Rectangle, error) { return image.PixelRect(rect) },
+		})
 	})
 }
 
@@ -822,7 +883,15 @@ func named(err error) *raster.Error {
 	if failure, isFailure := errors.AsType[*automation.Failure](err); isFailure {
 		return &raster.Error{Name: failure.Name, Message: failure.Message}
 	}
-	return &raster.Error{Name: raster.NameError, Message: err.Error()}
+	// What the device answers is named as in any other call: a screenshot of a device that
+	// is gone was a plain Error where device.info() threw an UnavailableError.
+	return &raster.Error{Name: automation.NameOf(err), Message: err.Error()}
+}
+
+func init() {
+	// A script's regular expression is JavaScript's; the selectors' translator writes it as
+	// one of Go's, or refuses what Go cannot match.
+	raster.CompilePattern = device.CompileScript
 }
 
 func failureOf(err error) error {

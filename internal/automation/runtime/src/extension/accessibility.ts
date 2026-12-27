@@ -153,10 +153,22 @@ const locate = async (
   const started = Date.now();
   const deadline = started + timeout;
   const pollUntil = started + pollLimit;
+  let polled = false;
+  // The read before, which matched nothing: no one holds it, and kept with the
+  // ones scripts hold, a search that waits pushed those out.
+  let replaces: string | undefined;
   for (;;) {
-    const found = await invoke<Found>("accessibility.find", [encoded, read], {
-      signal,
-    });
+    // A read that polls asks for the screen as it is now. The engine may
+    // answer a tree it kept from a moment ago, and a change that adds or
+    // removes no element, a value that counts up, reports nothing that would
+    // end its keeping: polling read the same tree again and again.
+    const found: Found = await invoke<Found>(
+      "accessibility.find",
+      [encoded, polled ? { ...read, fresh: true, replaces } : read],
+      { signal },
+    );
+    polled = true;
+    replaces = found.snapshot?.id;
     const element = pickFrom(found.snapshot, selectors, mode);
     if (element !== null) {
       return element;
@@ -368,6 +380,121 @@ export const find = async (
   });
 };
 
+// How often a wait reads the screen anew when no push tells it of a change.
+const waitRead = 500;
+const waitDefault = 10000;
+
+// waitFor reads the screen until an element matches, or until none does.
+// find waits for an element to appear only; the end of a spinner or of an
+// alert was a loop of sleeps for every script to write.
+export const waitFor = async (
+  selector: unknown,
+  options?: Options,
+): Promise<AccessibilityElement | null> => {
+  const selectors = selectorsOf(selector);
+  const {
+    state = "present",
+    timeoutMs = waitDefault,
+    depth,
+  } = optionsOf(options, ["state", "timeoutMs", "depth"]);
+  if (state !== "present" && state !== "absent") {
+    throw new TypeError('state must be "present" or "absent"');
+  }
+  const timeout = limitOf(timeoutMs, "timeoutMs");
+  const signal = signalOf(options);
+  const encoded = selectors.map((item) => encode(item).value);
+  const deadline = Date.now() + timeout;
+  let again = false;
+  let replaces: string | undefined;
+  for (;;) {
+    const found: Found = await invoke<Found>(
+      "accessibility.find",
+      [encoded, again ? { depth, fresh: true, replaces } : { depth }],
+      { signal },
+    );
+    again = true;
+    replaces = found.snapshot?.id;
+    const element = pickFrom(found.snapshot, selectors, "best");
+    if (state === "present" && element !== null) {
+      return element;
+    }
+    // An app that does not answer shows nothing, which is not its element
+    // being gone.
+    if (state === "absent" && element === null && found.failure === undefined) {
+      return null;
+    }
+    const now = Date.now();
+    if (now >= deadline) {
+      const wanted = selectors.map(describeSelector).join(" or ");
+      throw errorFrom({
+        name: "TimeoutError",
+        message:
+          state === "present"
+            ? `no element matched ${wanted} within ${timeout} ms`
+            : `an element still matches ${wanted} after ${timeout} ms`,
+      });
+    }
+    await invoke(
+      "accessibility.changed",
+      [found.seen, Math.min(deadline - now, waitRead)],
+      { signal },
+    );
+  }
+};
+
+const directions = ["down", "up", "left", "right"];
+const mostPages = 50;
+
+// scroll moves a scroll view by pages toward content further in a direction:
+// the largest of the screen, or the one an element belongs to.
+export const scroll = async (direction: unknown, options?: Options) => {
+  if (typeof direction !== "string" || !directions.includes(direction)) {
+    throw new TypeError('the direction is "down", "up", "left" or "right"');
+  }
+  const {
+    within,
+    pages = 1,
+    observe,
+  } = optionsOf(options, ["within", "pages", "observe"]);
+  if (
+    typeof pages !== "number" ||
+    !Number.isInteger(pages) ||
+    pages < 1 ||
+    pages > mostPages
+  ) {
+    throw new RangeError(`pages must be an integer from 1 to ${mostPages}`);
+  }
+  if (within !== undefined && !(within instanceof AccessibilityElement)) {
+    throw new TypeError("within must be an element");
+  }
+  const watched = observeOf(observe);
+  const signal = signalOf(options);
+  let container = "";
+  let done = 0;
+  for (; done < pages; done++) {
+    // The screen is read for each page: what was read before the page
+    // before it names elements that have moved since.
+    const ref =
+      within !== undefined && done === 0
+        ? refOf(within)
+        : (
+            await invoke<RawSnapshot>("accessibility.snapshot", [{}], {
+              signal,
+            })
+          ).root.ref;
+    const paged = await invoke<{ moved: boolean; container: string }>(
+      "accessibility.scrollPage",
+      [ref, direction],
+      { signal },
+    );
+    container = paged.container;
+    if (!paged.moved) {
+      break;
+    }
+  }
+  return observed({ moved: done > 0, pages: done, container }, watched, signal);
+};
+
 export const setText = (element: unknown, text: unknown, options?: Options) => {
   const target = elementOf(element, "accessibility.setText");
   if (typeof text !== "string") {
@@ -414,32 +541,54 @@ export const observed = async <T extends object>(
   if (observe === undefined) {
     return Object.freeze(result);
   }
-  let frame: RasterImage;
-  let settled = true;
+  // The action is done by now. A failure to look at the screen afterwards,
+  // an app that stopped answering or a stream that closed, is told in the
+  // result: thrown, it hid that the action went through, and a caller that
+  // tried again acted twice.
   try {
-    frame = await imageResult(
-      run(
-        "screen.waitForStable",
-        { durationMs: settleQuiet, timeoutMs: settleLimit },
-        [],
-        signal,
-      ),
-    );
+    let frame: RasterImage;
+    let settled = true;
+    try {
+      frame = await imageResult(
+        run(
+          "screen.waitForStable",
+          { durationMs: settleQuiet, timeoutMs: settleLimit },
+          [],
+          signal,
+        ),
+      );
+    } catch (error) {
+      if ((error as Error).name !== "TimeoutError") {
+        throw error;
+      }
+      settled = false;
+      frame = await imageResult(run("screen.get", {}, [], signal));
+    }
+    if (observe === "frame") {
+      return Object.freeze({ ...result, settled, frame });
+    }
+    return Object.freeze({
+      ...result,
+      settled,
+      snapshot: await snapshot({ signal }),
+    });
   } catch (error) {
-    if ((error as Error).name !== "TimeoutError") {
+    if (signal?.aborted) {
       throw error;
     }
-    settled = false;
-    frame = await imageResult(run("screen.get", {}, [], signal));
+    const failure = error as { name?: unknown; message?: unknown };
+    return Object.freeze({
+      ...result,
+      settled: false,
+      observeError: Object.freeze({
+        name: typeof failure?.name === "string" ? failure.name : "Error",
+        message:
+          typeof failure?.message === "string"
+            ? failure.message
+            : String(error),
+      }),
+    });
   }
-  if (observe === "frame") {
-    return Object.freeze({ ...result, settled, frame });
-  }
-  return Object.freeze({
-    ...result,
-    settled,
-    snapshot: await snapshot({ signal }),
-  });
 };
 
 export interface RawTap {

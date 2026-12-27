@@ -778,8 +778,10 @@ let createSignal: () => AbortSignal;
 const timeoutMilliseconds = integer("unsigned long long", "EnforceRange");
 const longestTimer = 2 ** 31 - 1;
 
+// The timer of a timeout signal is not one its script set: a request that
+// ends before its signal leaves nothing pending worth a warning.
 const after = (milliseconds: number, steps: () => void) => {
-  setTimeout(
+  (native.setQuietTimeout ?? setTimeout)(
     milliseconds > longestTimer
       ? () => after(milliseconds - longestTimer, steps)
       : steps,

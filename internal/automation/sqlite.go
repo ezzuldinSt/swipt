@@ -116,14 +116,21 @@ func newDatabaseStore() databaseStore {
 	return databaseStore{databases: make(map[int]*database), watchers: make(map[*databaseWatcher]struct{})}
 }
 
-func sqliteOperation(_ context.Context, call *operation) (any, error) {
+func sqliteOperation(ctx context.Context, call *operation) (any, error) {
 	if len(call.args) != 1 {
 		return nil, E.Cause1(ErrInvalid, E.New("takes 1 argument, not ", len(call.args)))
 	}
-	return call.engine.host.SQLite(call.engine, call.engine.dataOwner(), call.args[0])
+	e := call.engine
+	value, err := e.host.SQLite(ctx, e, e.dataOwner(), call.args[0])
+	if e.ctx.Err() != nil {
+		e.host.CloseDatabases(e, "")
+	}
+	return value, err
 }
 
-func (h *Host) SQLite(client any, swiplet string, request []byte) (any, error) {
+// SQLite serves a database request. A statement still running when ctx ends is interrupted,
+// so a query without end holds neither the engine nor the database past its script's limit.
+func (h *Host) SQLite(ctx context.Context, client any, swiplet string, request []byte) (any, error) {
 	var call databaseRequest
 	if err := json.Unmarshal(request, &call); err != nil {
 		return nil, E.Cause1(ErrInvalid, E.Cause(err, "decode the database request"))
@@ -165,7 +172,7 @@ func (h *Host) SQLite(client any, swiplet string, request []byte) (any, error) {
 		return nil, backupDatabase(db, schemaName(call.Schema), source, schemaName(call.SourceSchema))
 	}
 	db.access.Lock()
-	result, err := db.serve(call)
+	result, err := db.serve(ctx, call)
 	changes := db.takeChanges()
 	db.access.Unlock()
 	h.publishChanges(swiplet, changes)
@@ -265,11 +272,8 @@ func (h *Host) deserializeDatabase(client any, swiplet string, call databaseRequ
 	if err != nil {
 		return nil, E.Cause(err, "deserialize the database")
 	}
-	if len(call.Data) > 19 && call.Data[18] == 2 && call.Data[19] == 2 {
-		call.Data[18], call.Data[19] = 1, 1
-	}
 	if len(call.Data) > 0 {
-		if err = db.restore(call.Data); err != nil {
+		if err = restoreDatabase(db.conn, "main", call.Data); err != nil {
 			db.close()
 			return nil, E.Cause(err, "deserialize the database")
 		}
@@ -281,6 +285,8 @@ func memoryFile() string {
 	return "file:/swipt-" + strconv.FormatUint(memorySequence.Add(1), 10) + "?vfs=memdb"
 }
 
+var journalAccess sync.Mutex
+
 func openConnection(client any, swiplet, directory, path, file string, watch bool) (*database, error) {
 	conn, err := openSQLite(file, path == memoryDatabase)
 	if err != nil {
@@ -290,7 +296,12 @@ func openConnection(client any, swiplet, directory, path, file string, watch boo
 	conn.confine(directory)
 	conn.setWait()
 	if path != memoryDatabase {
-		if err = conn.exec("PRAGMA journal_mode = WAL"); err != nil {
+		// One at a time: the first connections to a new file each change its journal, for which
+		// SQLite does not wait for the other but fails at once, as locked.
+		journalAccess.Lock()
+		err = conn.exec("PRAGMA journal_mode = WAL")
+		journalAccess.Unlock()
+		if err != nil {
 			db.close()
 			return nil, err
 		}
@@ -310,7 +321,13 @@ func (h *Host) register(db *database) any {
 	return map[string]any{"handle": db.handle, "path": db.path}
 }
 
-func (db *database) restore(data []byte) error {
+// restoreDatabase puts a database given as its bytes in place of one of a connection's. Bytes
+// of one kept with a write-ahead log say so, and a database in memory, which can have none,
+// could not be opened with them.
+func restoreDatabase(conn *sqliteConn, schema string, data []byte) error {
+	if len(data) > 19 && data[18] == 2 && data[19] == 2 {
+		data[18], data[19] = 1, 1
+	}
 	scratch, err := openSQLite(memoryDatabase, false)
 	if err != nil {
 		return err
@@ -319,7 +336,7 @@ func (db *database) restore(data []byte) error {
 	if err = scratch.deserialize(data); err != nil {
 		return err
 	}
-	return copyDatabase(db.conn, "main", scratch, "main")
+	return copyDatabase(conn, schema, scratch, "main")
 }
 
 func backupDatabase(dest *database, destSchema string, source *database, sourceSchema string) error {
@@ -335,6 +352,12 @@ func backupDatabase(dest *database, destSchema string, source *database, sourceS
 	}
 	if dest.conn == nil || source.conn == nil {
 		return errDatabaseClosed
+	}
+	// Copied page by page into memory, the source's write-ahead log would be claimed there.
+	if dest.path == memoryDatabase && source.path != memoryDatabase {
+		if data, ok := source.conn.serialize(sourceSchema); ok && len(data) > 0 {
+			return restoreDatabase(dest.conn, destSchema, data)
+		}
 	}
 	return copyDatabase(dest.conn, destSchema, source.conn, sourceSchema)
 }
@@ -420,7 +443,7 @@ func (h *Host) assetPath(swiplet, asset string) (string, error) {
 	if err != nil {
 		return "", E.Cause1(ErrNotFound, E.New("the swiplet has no assets"))
 	}
-	resolved, err := filepath.EvalSymlinks(location.Path)
+	resolved, err := filepath.EvalSymlinks(fileURLPath(location))
 	if err != nil {
 		return "", E.Cause1(ErrNotFound, E.New("there is no asset ", strconv.Quote(asset)))
 	}
@@ -428,6 +451,15 @@ func (h *Host) assetPath(swiplet, asset string) (string, error) {
 		return "", E.Cause1(ErrNotAllowed, E.New(strconv.Quote(asset), " is not an asset of the swiplet"))
 	}
 	return resolved, nil
+}
+
+// fileURLPath is the path a file URL names on this computer: on Windows "/C:/a/b" is "C:\a\b".
+func fileURLPath(location *url.URL) string {
+	local := filepath.FromSlash(location.Path)
+	if trimmed := strings.TrimPrefix(local, string(filepath.Separator)); filepath.VolumeName(trimmed) != "" {
+		return trimmed
+	}
+	return local
 }
 
 func copyFile(target *os.File, source string) error {
@@ -478,6 +510,10 @@ func (h *Host) CloseDatabases(client any, swiplet string) {
 	var closing []*database
 	for handle, db := range h.databases.databases {
 		if (client == nil || db.client == client) && (swiplet == "" || db.swiplet == swiplet) {
+			// close waits for the statement that runs, which without this may never end.
+			if db.conn != nil {
+				db.conn.interrupt()
+			}
 			closing = append(closing, db)
 			delete(h.databases.databases, handle)
 		}
@@ -532,10 +568,25 @@ func (db *database) close() {
 	db.conn = nil
 }
 
-func (db *database) serve(call databaseRequest) (any, error) {
+func (db *database) serve(ctx context.Context, call databaseRequest) (any, error) {
 	if db.conn == nil {
 		return nil, errDatabaseClosed
 	}
+	if ctx.Err() != nil {
+		return nil, context.Cause(ctx)
+	}
+	conn := db.conn
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		conn.interrupt()
+		close(interrupted)
+	})
+	// An interrupt on its way must land before the next call starts, or it would end that one.
+	defer func() {
+		if !stop() {
+			<-interrupted
+		}
+	}()
 	switch call.Op {
 	case "exec":
 		return nil, db.conn.exec(call.SQL)
@@ -614,6 +665,12 @@ func (db *database) run(stmt sqliteStmt, params json.RawMessage, count int) (any
 	db.conn.clearBindings(stmt)
 	if err := db.bind(stmt, params); err != nil {
 		return nil, err
+	}
+	// A statement that writes and answers rows, by RETURNING, has written all of them at its
+	// first row, but counts its changes only at its end: read a row at a time, it told the
+	// count of the statement before. It is read whole.
+	if !db.conn.readOnly(stmt) {
+		count = 0
 	}
 	rows, done, err := db.read(stmt, count)
 	if err != nil {

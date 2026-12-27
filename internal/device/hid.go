@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
@@ -167,6 +168,15 @@ func (q *hidQueue) videoReady() {
 	}
 }
 
+// A grant is handed over once: the queue grants it or its caller gives it up,
+// whichever claims state first, so that the queue never waits for the release
+// of a grant nobody holds.
+const (
+	grantQueued int32 = iota
+	grantGranted
+	grantGivenUp
+)
+
 type hidGrant struct {
 	queue *hidQueue
 	conn  *conn
@@ -174,6 +184,7 @@ type hidGrant struct {
 	ready chan struct{}
 	done  chan struct{}
 	once  sync.Once
+	state atomic.Int32
 }
 
 func (q *hidQueue) acquire(ctx context.Context, c *conn) (*hidGrant, error) {
@@ -184,10 +195,10 @@ func (q *hidQueue) acquire(ctx context.Context, c *conn) (*hidGrant, error) {
 		return grant, nil
 	case <-ctx.Done():
 	}
-	select {
-	case <-grant.ready:
+	if !grant.state.CompareAndSwap(grantQueued, grantGivenUp) {
+		// The queue granted it as the wait ended, and waits for its release.
+		<-grant.ready
 		grant.release()
-	default:
 	}
 	return nil, E.Cause(ctx.Err(), "wait for the device's input")
 }
@@ -311,7 +322,7 @@ func (q *hidQueue) resetState() {
 func (q *hidQueue) handle(ctx context.Context, item hidItem) {
 	if item.grant != nil {
 		grant := item.grant
-		if grant.ctx.Err() != nil {
+		if grant.ctx.Err() != nil || !grant.state.CompareAndSwap(grantQueued, grantGranted) {
 			return
 		}
 		close(grant.ready)
