@@ -219,12 +219,22 @@ func GuestInstall(ctx context.Context, udid, archive, bundleID string) error {
 	return instproxy.InstallStaged(install, staged)
 }
 
+// unexpectedArchive answers an archive that is not in the form these edits were written for,
+// one of another iOS for one, as an error: its references are followed as they are found, and
+// one that leads nowhere would otherwise end the process.
+func unexpectedArchive(what string, err *error) {
+	if recovered := recover(); recovered != nil {
+		*err = E.New(what, " are not in the form expected: ", fmt.Sprint(recovered))
+	}
+}
+
 // A local network decision is a NEPathRule of the NEPathController with
 // IgnoreRouteRules, with these values once allowed (NetworkExtension, iPhone18,2,
 // iOS 27.0.1 24A446).
-func allowLocalNetwork(data []byte, bundleID string) ([]byte, error) {
+func allowLocalNetwork(data []byte, bundleID string) (edited []byte, err error) {
+	defer unexpectedArchive("the local network rules", &err)
 	var archive map[string]any
-	_, err := plist.Unmarshal(data, &archive)
+	_, err = plist.Unmarshal(data, &archive)
 	if err != nil {
 		return nil, err
 	}
@@ -272,9 +282,10 @@ func allowLocalNetwork(data []byte, bundleID string) ([]byte, error) {
 
 // SpringBoard keeps the notification settings of an app as a BBSectionInfo archive,
 // allowed when authorizationStatus is 2 (BulletinBoard, iPhone18,2, iOS 27.0.1 24A446).
-func allowNotifications(data []byte, bundleID, name string) ([]byte, error) {
+func allowNotifications(data []byte, bundleID, name string) (edited []byte, err error) {
+	defer unexpectedArchive("the notification settings", &err)
 	var settings map[string]any
-	_, err := plist.Unmarshal(data, &settings)
+	_, err = plist.Unmarshal(data, &settings)
 	if err != nil {
 		return nil, err
 	}

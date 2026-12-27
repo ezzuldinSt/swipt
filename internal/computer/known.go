@@ -28,6 +28,9 @@ type knownDevice struct {
 	// Scanned is when the network the device answered in was last asked for it
 	// address by address (scanNear), which is done seldom.
 	Scanned time.Time `json:"scanned,omitzero"`
+	// Network names the network Address is in, by its router's hardware address
+	// (networkOf); empty when that could not be told.
+	Network string `json:"network,omitempty"`
 }
 
 func (d knownDevice) address() netip.Addr {
@@ -38,6 +41,24 @@ func (d knownDevice) address() netip.Addr {
 type knownDevices struct {
 	path   string
 	access sync.Mutex
+	// network names the network of an address this computer is on (networkOf); nil names none.
+	network func(address netip.Addr) string
+}
+
+// elsewhere tells whether this computer is on another network than the one the device was
+// last at an address in. Networks number their addresses alike, 192.168.1.0/24 above all, so
+// the address alone does not tell the home network from a café's, which is not to be asked
+// address by address. A network that cannot be told apart counts as the same.
+func (k *knownDevices) elsewhere(udid string, last netip.Addr) bool {
+	if k == nil || k.network == nil || !last.IsValid() {
+		return false
+	}
+	known, found := k.find(udid)
+	if !found || known.Network == "" {
+		return false
+	}
+	current := k.network(last)
+	return current != "" && !strings.EqualFold(current, known.Network)
 }
 
 // newKnownDevices keeps the devices in directory; without one, it keeps none.
@@ -45,7 +66,7 @@ func newKnownDevices(directory string) *knownDevices {
 	if directory == "" {
 		return &knownDevices{}
 	}
-	return &knownDevices{path: filepath.Join(directory, knownFile)}
+	return &knownDevices{path: filepath.Join(directory, knownFile), network: networkOf}
 }
 
 type knownFileContent struct {
@@ -91,6 +112,9 @@ func (k *knownDevices) remember(device knownDevice) error {
 	if k == nil || k.path == "" || device.UDID == "" {
 		return nil
 	}
+	if address := device.address(); address.IsValid() && device.Network == "" && k.network != nil {
+		device.Network = k.network(address)
+	}
 	k.access.Lock()
 	defer k.access.Unlock()
 	devices := k.load()
@@ -101,7 +125,7 @@ func (k *knownDevices) remember(device knownDevice) error {
 			device.Name = previous.Name
 		}
 		if device.Address == "" {
-			device.Address = previous.Address
+			device.Address, device.Network = previous.Address, previous.Network
 		}
 		if device.Connected.IsZero() {
 			device.Connected = previous.Connected

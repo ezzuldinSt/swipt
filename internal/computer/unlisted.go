@@ -153,7 +153,7 @@ func reachUnlisted(ctx context.Context, candidate knownDevice, known *knownDevic
 			return reached, nil
 		}
 	}
-	if candidate.Name != "" && reach.scan != nil && reach.now().Sub(candidate.Scanned) >= scanEvery {
+	if candidate.Name != "" && reach.scan != nil && reach.now().Sub(candidate.Scanned) >= scanEvery && !known.elsewhere(candidate.UDID, last) {
 		_ = known.remember(knownDevice{UDID: candidate.UDID, Scanned: reach.now()})
 		for _, address := range reach.scan(ctx, last) {
 			if reached, ok := try(address, false); ok {

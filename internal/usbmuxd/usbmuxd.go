@@ -20,6 +20,10 @@ const (
 	protocolVersion = 1
 	messagePlist    = 8
 	progName        = "swipt"
+	// requestLimit is how long usbmuxd may take to answer, and replyLimit how much: a pair
+	// record, its largest answer, is some kilobytes.
+	requestLimit = 60 * time.Second
+	replyLimit   = 16 << 20
 )
 
 type Device struct {
@@ -187,6 +191,10 @@ func request(ctx context.Context, conn net.Conn, message map[string]any) (map[st
 	}
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
+	// usbmuxd answers what it knows at once, and a connection to a device within the time its
+	// network gives it; one that answers neither is stuck, and was waited for without end.
+	_ = conn.SetDeadline(time.Now().Add(requestLimit))
+	defer func() { _ = conn.SetDeadline(time.Time{}) }()
 	var frame bytes.Buffer
 	_ = binary.Write(&frame, binary.LittleEndian, header{Length: uint32(16 + len(body)), Version: protocolVersion, Type: messagePlist, Tag: 1})
 	frame.Write(body)
@@ -199,6 +207,9 @@ func request(ctx context.Context, conn net.Conn, message map[string]any) (map[st
 	}
 	if reply.Length < 16 {
 		return nil, E.New("usbmuxd: bad reply length ", reply.Length)
+	}
+	if reply.Length > replyLimit {
+		return nil, E.New("usbmuxd: a reply of ", reply.Length, " bytes to ", message["MessageType"])
 	}
 	payload := make([]byte, reply.Length-16)
 	if _, err = io.ReadFull(conn, payload); err != nil {

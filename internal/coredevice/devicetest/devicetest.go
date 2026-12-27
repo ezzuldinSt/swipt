@@ -45,6 +45,9 @@ func Connect(t *testing.T, ctx context.Context) *coredevice.Device {
 	}
 	record.UDID = found.UDID
 	options := coredevice.LockdownOptions{Address: found.Address, Record: record, Logger: logger.NOP()}
+	if found.Address.IsValid() {
+		options.Heartbeat = coredevice.HeartbeatIfRefused
+	}
 	if !found.Address.IsValid() {
 		options.Dial = func(ctx context.Context, port uint16) (net.Conn, error) { return usbmuxd.Dial(ctx, found.ID, port) }
 	}

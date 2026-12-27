@@ -3,6 +3,7 @@ package computer
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -34,6 +35,9 @@ const (
 	// (iPhone18,2, iOS 27.0.1 24A446 on Wi-Fi).
 	directDialTimeout = 3 * time.Second
 	directPatience    = 8 * time.Second
+	// relayPatience is how long a connection through usbmuxd may take to open. It is Apple's
+	// to keep up and slower over Wi-Fi, but one that hangs must not stop the next attempt.
+	relayPatience = 45 * time.Second
 	// After a direct connection to an address fails, connections go through
 	// the relay for this long before trying that address again.
 	directRetry = 2 * time.Minute
@@ -53,7 +57,9 @@ var directKeepAlive = net.KeepAliveConfig{Enable: true, Idle: 5 * time.Second, I
 // it is reached at the address it answered at last, the ones Bonjour finds
 // for it, and the ones that answer lockdown in the network it was in, which
 // the pair record tells from another device's; the address reached also
-// serves the next start. A device connected by USB has the address usbmuxd
+// serves the next start. A direct connection answers the device's heartbeat
+// itself (lockdown.HeartbeatService) unless another program does, as usbmuxd
+// does only while it lists the device. A device connected by USB has the address usbmuxd
 // lists for it on the network remembered, for when the cable is out.
 type router struct {
 	udid   string
@@ -71,11 +77,15 @@ type router struct {
 	lookup     func(ctx context.Context, mac string) ([]netip.Addr, bool, error)
 	scan       func(ctx context.Context, last netip.Addr) []netip.Addr
 	now        func() time.Time
+	// shared leaves the heartbeat to a server that runs beside a test.
+	shared bool
 
 	access   sync.Mutex
 	address  netip.Addr
 	failed   netip.Addr
 	failedAt time.Time
+	// last is the last direct connection, whose end tells how the next is made.
+	last *coredevice.Device
 	// scannedAt is when the network the device was in was last asked for it.
 	scannedAt time.Time
 }
@@ -179,14 +189,24 @@ func (r *router) connect(ctx context.Context) (*coredevice.Device, error) {
 	tried := make(map[netip.Addr]bool)
 	direct := func(address netip.Addr) *coredevice.Device {
 		tried[address] = true
-		connected, err := r.connectDirect(ctx, address, record)
+		connected, err := r.connectDirect(ctx, address, record, listed)
 		if err == nil {
 			r.reached(address)
 			return connected
 		}
+		// It is the device all the same, which the next attempt finds here at once: only a
+		// connection told where it was, so one that kept failing went on waiting for the
+		// address of before, and came by this one every scanEvery.
+		itself := errors.Is(err, coredevice.ErrTunnelRefused)
 		r.access.Lock()
 		r.failed, r.failedAt = address, r.now()
+		if itself {
+			r.address = address
+		}
 		r.access.Unlock()
+		if itself {
+			r.remember(knownDevice{UDID: r.udid, Name: r.name, Address: address.String()})
+		}
 		failures = append(failures, E.Cause(err, "connect to the device at ", address))
 		return nil
 	}
@@ -236,7 +256,12 @@ func (r *router) connect(ctx context.Context) (*coredevice.Device, error) {
 		r.logger.Info(E.Errors(failures...), "; connecting through usbmuxd instead")
 	}
 	r.logger.Debug("connecting through ", found.Connection, " as usbmuxd device ", found.ID)
-	connected, err := r.open(ctx, coredevice.LockdownOptions{Record: record, Dial: r.dialRelay(found.ID), Logger: r.logger, Bulk: r.bulk})
+	opening, opened := context.WithTimeout(ctx, relayPatience)
+	connected, err := r.open(opening, coredevice.LockdownOptions{Record: record, Dial: r.dialRelay(found.ID), Logger: r.logger, Bulk: r.bulk})
+	opened()
+	if err != nil && ctx.Err() == nil && errors.Is(opening.Err(), context.DeadlineExceeded) {
+		err = E.Cause(err, "no connection through usbmuxd within ", relayPatience)
+	}
 	if err == nil {
 		known := knownDevice{UDID: r.udid, Name: r.name, Connected: r.now()}
 		// Connected by USB, the device is listed on the network too when it is on
@@ -280,7 +305,7 @@ func (r *router) scanNear(ctx context.Context) []netip.Addr {
 		r.scannedAt = r.now()
 	}
 	r.access.Unlock()
-	if !due {
+	if !due || r.known.elsewhere(r.udid, last) {
 		return nil
 	}
 	return r.scan(ctx, last)
@@ -323,18 +348,36 @@ func (r *router) directAddress(found usbmuxd.Device) netip.Addr {
 	return r.address
 }
 
-func (r *router) connectDirect(ctx context.Context, address netip.Addr, record *lockdown.PairRecord) (*coredevice.Device, error) {
+func (r *router) connectDirect(ctx context.Context, address netip.Addr, record *lockdown.PairRecord, listed bool) (*coredevice.Device, error) {
 	r.logger.Debug("connecting straight to ", address)
 	ctx, cancel := context.WithTimeout(ctx, directPatience)
 	defer cancel()
 	dial := func(ctx context.Context, port uint16) (net.Conn, error) {
 		return r.dialDirect(ctx, netip.AddrPortFrom(address, port))
 	}
-	connected, err := r.open(ctx, coredevice.LockdownOptions{Record: record, Dial: dial, Logger: r.logger, Bulk: r.bulk})
+	connected, err := r.open(ctx, coredevice.LockdownOptions{Record: record, Dial: dial, Logger: r.logger, Bulk: r.bulk, Heartbeat: r.heartbeat(listed)})
+	if err == nil {
+		r.access.Lock()
+		r.last = connected
+		r.access.Unlock()
+	}
 	if err != nil && errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
 		err = E.Cause(err, "no answer within ", directPatience)
 	}
 	return connected, err
+}
+
+// heartbeat is whose heartbeat a direct connection goes by. usbmuxd holds one for a device it
+// lists, and a program that took the last connection's place holds one too: replacing theirs
+// would end what they have open, and they ours in turn.
+func (r *router) heartbeat(listed bool) coredevice.HeartbeatMode {
+	r.access.Lock()
+	last := r.last
+	r.access.Unlock()
+	if r.shared || listed || last != nil && errors.Is(last.Err(), coredevice.ErrHeartbeatEnded) && errors.Is(last.Err(), io.EOF) {
+		return coredevice.HeartbeatIfRefused
+	}
+	return coredevice.HeartbeatFirst
 }
 
 // moved reports whether a new connection would reach the device another way

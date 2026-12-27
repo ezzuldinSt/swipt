@@ -66,6 +66,9 @@ func dialer(id uint64) lockdown.Dialer {
 	}
 }
 
+// nameLimit is how long a device may take to tell its name.
+const nameLimit = 15 * time.Second
+
 func chooseDevice(ctx context.Context, given string) (pairedDevice, error) {
 	listed, err := usbmuxd.ListDevices(ctx)
 	if err != nil {
@@ -74,7 +77,11 @@ func chooseDevice(ctx context.Context, given string) (pairedDevice, error) {
 	var devices []pairedDevice
 	var unread []error
 	for _, found := range preferUSB(listed) {
-		value, err := lockdown.GetValue(ctx, dialer(found.ID), "DeviceName")
+		// One device that does not answer, as one that just went to sleep on Wi-Fi, must not
+		// hold up the choice among the others.
+		asking, answered := context.WithTimeout(ctx, nameLimit)
+		value, err := lockdown.GetValue(asking, dialer(found.ID), "DeviceName")
+		answered()
 		if err != nil {
 			if ctx.Err() != nil {
 				return pairedDevice{}, err
