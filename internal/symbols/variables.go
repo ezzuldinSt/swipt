@@ -1149,7 +1149,9 @@ func (v *Variable) Value(address uint64, machine *Machine, base FrameBase) Value
 	}
 	size := 0
 	if v.Type != nil {
-		size = int(min(v.Type.Size, valueLimit))
+		// Debug information that is damaged, or an array counted past what 64 bits hold, can
+		// give a size below zero.
+		size = int(max(min(v.Type.Size, valueLimit), 0))
 	}
 	value := Value{Available: true}
 	data := place.Value

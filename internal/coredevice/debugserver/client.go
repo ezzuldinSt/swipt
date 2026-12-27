@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	E "github.com/sagernet/sing/common/exceptions"
@@ -21,6 +22,10 @@ type Client struct {
 	addressMask uint64
 	// resuming tells that the packet which resumes the process is sent and its stop awaited.
 	resuming atomic.Bool
+	// interrupting is held to write an interrupt and to end a resume, so that a resume knows
+	// whether one was sent while it was awaited, which interruptSent tells.
+	interrupting  sync.Mutex
+	interruptSent bool
 }
 
 // HostInfo is what qHostInfo tells of the device.
@@ -209,6 +214,9 @@ func (c *Client) Kill(ctx context.Context) error {
 // ReadMemory reads up to length bytes at an address; it answers fewer when the end of the
 // range is not readable, and an error when its start is not.
 func (c *Client) ReadMemory(ctx context.Context, address uint64, length int) ([]byte, error) {
+	if length <= 0 {
+		return nil, nil
+	}
 	out := make([]byte, 0, length)
 	for len(out) < length {
 		// The `x` reply is binary, so a chunk fits debugserver's packets whatever it holds.

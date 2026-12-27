@@ -94,7 +94,9 @@ func (l *eventLog) add(kind, text string, fill func(*Event)) {
 func (l *eventLog) since(sequence uint64, limit int) (events []Event, next uint64, dropped uint64) {
 	l.access.Lock()
 	defer l.access.Unlock()
-	if len(l.events) == 0 {
+	// A number past the newest event asks for nothing; taken as a place in the events, it
+	// overflowed into a negative one.
+	if len(l.events) == 0 || sequence >= l.next {
 		return nil, l.next - 1, 0
 	}
 	first := l.events[0].Sequence

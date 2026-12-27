@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"io"
+	"math"
 	"sort"
 	"strings"
 
@@ -96,6 +97,18 @@ func (b *Binary) Section(segment, name string) *Section {
 
 // SectionData reads a section's bytes.
 func (b *Binary) SectionData(section *Section) ([]byte, error) {
+	// The section's last byte is read first: its size is the file's own word, and memory is
+	// taken by it.
+	if section.Size == 0 {
+		return nil, nil
+	}
+	if section.Size > math.MaxInt64/2 {
+		return nil, E.New("the section ", section.Segment, ",", section.Name, " claims ", section.Size, " bytes")
+	}
+	var last [1]byte
+	if _, err := b.reader.ReadAt(last[:], int64(section.Offset)+int64(section.Size)-1); err != nil {
+		return nil, E.Cause(err, "read the end of the section ", section.Segment, ",", section.Name, " of ", section.Size, " bytes")
+	}
 	data := make([]byte, section.Size)
 	if _, err := b.reader.ReadAt(data, int64(section.Offset)); err != nil {
 		return nil, E.Cause(err, "read the section ", section.Segment, ",", section.Name)

@@ -322,7 +322,12 @@ func (s *Store) extract(entry *zip.File, name string, note func(Build)) error {
 	}
 	_ = os.Remove(kept)
 	if err = os.Rename(temporary.Name(), kept); err != nil {
-		return err
+		// Windows does not replace a file that is open, as the one kept from before is once
+		// its symbols were used. When it is the same build at the same size, it is what was
+		// to be put there.
+		if !sameBuild(kept, temporary.Name(), binary.UUID) {
+			return err
+		}
 	}
 	s.record(binary.UUID, name, kept, hasCode, hasDebug, note)
 	return nil
@@ -370,6 +375,25 @@ func openBuild(build *Build) *Table {
 		}
 	}
 	return table
+}
+
+// sameBuild tells whether two files are of one size and the first is of the build.
+func sameBuild(kept, fresh, uuid string) bool {
+	have, err := os.Stat(kept)
+	if err != nil {
+		return false
+	}
+	want, err := os.Stat(fresh)
+	if err != nil || have.Size() != want.Size() {
+		return false
+	}
+	file, err := os.Open(kept)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	binary, err := OpenBinary(file)
+	return err == nil && binary.UUID == uuid
 }
 
 func openFile(path, uuid string) *Binary {

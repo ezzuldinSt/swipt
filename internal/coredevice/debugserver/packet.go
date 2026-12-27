@@ -56,11 +56,14 @@ const hexDigits = "0123456789abcdef"
 // readPacket reads the next packet's payload with its escapes undone, skipping
 // acknowledgements and notifications. checked tells whether the checksum is verified, which
 // it is until the no-acknowledgement mode starts.
-func readPacket(reader *bufio.Reader, checked bool) ([]byte, error) {
+//
+// begun tells whether a read that failed had taken the start of a packet: what is left of that
+// packet in the stream is then skipped by the next read, up to the packet after it.
+func readPacket(reader *bufio.Reader, checked bool) (payload []byte, begun bool, err error) {
 	for {
 		b, err := reader.ReadByte()
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		switch b {
 		case acknowledge, retransmit:
@@ -68,12 +71,12 @@ func readPacket(reader *bufio.Reader, checked bool) ([]byte, error) {
 		case packetStart, packetNotify:
 			payload, err := readPayload(reader, checked)
 			if err != nil {
-				return nil, err
+				return nil, b == packetStart, err
 			}
 			if b == packetNotify {
 				continue
 			}
-			return payload, nil
+			return payload, true, nil
 		}
 	}
 }
@@ -153,6 +156,11 @@ func requestName(packet string) string {
 // optionally `;` and a message in hex.
 func replyError(request, reply string) error {
 	if len(reply) < 3 || reply[0] != 'E' || !isHex(reply[1]) || !isHex(reply[2]) || (len(reply) > 3 && reply[3] != ';') {
+		return nil
+	}
+	// Memory read as bytes may begin with these very characters: for it only the three
+	// alone are an error, as for LLDB.
+	if strings.HasPrefix(request, "x") && len(reply) != 3 {
 		return nil
 	}
 	code, _ := strconv.ParseUint(reply[1:3], 16, 8)

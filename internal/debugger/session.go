@@ -55,6 +55,8 @@ type Session struct {
 	calls      callState
 	// interrupted tells that Interrupt asked for the stop under way.
 	interrupted bool
+	// interruptPending is set from Interrupt until the stop it asked for arrives.
+	interruptPending bool
 	// recovering is set while a call into the process is in flight that the process did not
 	// stop for: it is closed once the process stopped and the thread's registers are back.
 	recovering chan struct{}

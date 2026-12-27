@@ -249,6 +249,11 @@ func (s *Session) methodAddress(ctx context.Context, thread uint64, method strin
 
 // RemoveBreakpoint takes a breakpoint away.
 func (s *Session) RemoveBreakpoint(ctx context.Context, id int) error {
+	// debugserver takes no request while a call into the process is in flight: the
+	// breakpoint would be forgotten here and stay in the process.
+	if s.Unresponsive() {
+		return ErrUnresponsive
+	}
 	s.access.Lock()
 	breakpoint, found := s.breakpoints[id]
 	delete(s.breakpoints, id)

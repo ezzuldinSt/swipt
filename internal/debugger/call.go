@@ -412,7 +412,11 @@ func (s *Session) FunctionAddress(ctx context.Context, thread uint64, name strin
 		return 0, E.Cause(err, "look up ", name)
 	}
 	address = s.client.StripPointer(address)
-	s.calls.functions[name] = address
+	// Only what was found is kept: a function of a library the process loads later is
+	// looked up again.
+	if address != 0 {
+		s.calls.functions[name] = address
+	}
 	return address, nil
 }
 

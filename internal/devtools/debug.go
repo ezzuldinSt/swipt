@@ -31,6 +31,9 @@ type debugState struct {
 	// interrupting tells that the process was asked to stop and has not yet, and late that
 	// the command which asked gave up waiting: the process goes on when it stops at last.
 	interrupting, late bool
+	// describing tells that the process has stopped and its stop is being read, before the
+	// run is told of it: it still counts as running, and a command waits for the reading.
+	describing bool
 	// starting tells that the debugger is being set up: the process is held while its
 	// breakpoints are set, which is no stop of the run, and the commands wait, command
 	// being held, until it is let go.
@@ -62,6 +65,8 @@ func (d *debugState) started() {
 const (
 	// snapshotFrames is how many frames a stop's event shows.
 	snapshotFrames = 16
+	// describeWait is how long a command waits for a stop to be read; noteStop gives up first.
+	describeWait = 35 * time.Second
 	// pauseWait is how long a pause waits for the process to stop.
 	pauseWait = 10 * time.Second
 	// attachWait is how long attaching and reaching the app's entry may take.
@@ -122,8 +127,13 @@ func (r *Run) startDebugger(ctx context.Context, launched bool, breakpoints []st
 	if entry, err := session.EntryAddress(ctx); err == nil && entry != 0 {
 		marker, err := session.AddBreakpoint(ctx, 0, "0x"+strconv.FormatUint(entry, 16))
 		if err == nil {
+			// An app that never reaches its entry point, as one the system holds back, is
+			// stopped when the caller gives up: the wait had no end otherwise, with the
+			// commands' turn held through it.
+			gaveUp := context.AfterFunc(ctx, func() { _ = session.Interrupt() })
 			event, err := session.Continue(ctx)
-			_ = session.RemoveBreakpoint(ctx, marker.ID)
+			gaveUp()
+			_ = session.RemoveBreakpoint(context.WithoutCancel(ctx), marker.ID)
 			if err != nil {
 				return err
 			}
@@ -174,6 +184,7 @@ func (r *Run) resume(debug *debugState, run func() (debugserver.StopEvent, error
 			debug.state.Lock()
 			quiet, late := debug.quiet, debug.late
 			debug.interrupting, debug.late = false, false
+			debug.describing = err == nil && event.Kind == debugserver.StopStopped
 			debug.state.Unlock()
 			switch {
 			case err != nil:
@@ -190,6 +201,9 @@ func (r *Run) resume(debug *debugState, run func() (debugserver.StopEvent, error
 				r.finish(event.Text())
 			case late && interruptStop(debug.session):
 				// The pause of a command that gave up waiting for it: the process goes on.
+				debug.state.Lock()
+				debug.describing = false
+				debug.state.Unlock()
 				run = func() (debugserver.StopEvent, error) { return debug.session.Continue(r.ctx) }
 				continue
 			case !quiet || !interruptStop(debug.session):
@@ -204,7 +218,7 @@ func (r *Run) resume(debug *debugState, run func() (debugserver.StopEvent, error
 		// process go again since.
 		if !noted {
 			debug.state.Lock()
-			debug.running = false
+			debug.running, debug.describing = false, false
 			debug.state.Unlock()
 		}
 		close(stopped)
@@ -226,7 +240,7 @@ func (r *Run) noteStop(ctx context.Context, debug *debugState) {
 	// The run is stopped before the event tells it: who reads the event reads the state
 	// with it, and is not told again when the state follows.
 	debug.state.Lock()
-	debug.running = false
+	debug.running, debug.describing = false, false
 	if err == nil {
 		debug.snapshot = snapshot
 	}
@@ -276,6 +290,17 @@ func (r *Run) pauseLocked(ctx context.Context, debug *debugState, quiet bool) (w
 	if !debug.isRunning() {
 		return false, nil
 	}
+	debug.state.Lock()
+	describing := debug.describing
+	debug.state.Unlock()
+	if describing {
+		// It has stopped by itself. Asked to stop once more, it is found not running, which
+		// failed every command given in the moment after a breakpoint was hit.
+		if !debug.waitStopped(ctx, describeWait) {
+			return true, E.New("the process has stopped, and reading where took longer than ", describeWait)
+		}
+		return false, nil
+	}
 	if debug.session.Unresponsive() {
 		return true, debugger.ErrUnresponsive
 	}
@@ -321,6 +346,11 @@ func (r *Run) whileStopped(ctx context.Context, command func(session *debugger.S
 	wasRunning, err := r.pauseLocked(ctx, debug, true)
 	if err != nil {
 		return err
+	}
+	// A process with a call in flight that it does not come back from answers no request:
+	// the command would wait on the connection for as long as its caller lets it.
+	if debug.session.Unresponsive() {
+		return debugger.ErrUnresponsive
 	}
 	// A process that stopped by itself as it was paused, at a breakpoint or a fault, stays
 	// stopped after the command: only the command's own pause is undone.
@@ -425,17 +455,21 @@ func (r *Run) advance(ctx context.Context, wait time.Duration, run func(session 
 	if err != nil {
 		return nil, err
 	}
+	// The commands' turn is given up for the wait: held through it, a pause asked for while
+	// a continue waited for its stop waited as long itself.
 	debug.command.Lock()
-	defer debug.command.Unlock()
-	if debug.isRunning() {
-		if wait > 0 && debug.waitStopped(ctx, wait) {
-			return r.afterStop(ctx, debug)
-		}
+	if !debug.isRunning() {
+		thread := debug.session.LastStop().Thread
+		r.resume(debug, func() (debugserver.StopEvent, error) { return run(debug.session, thread) })
+	}
+	debug.command.Unlock()
+	if wait <= 0 || !debug.waitStopped(ctx, wait) {
 		return nil, nil
 	}
-	thread := debug.session.LastStop().Thread
-	r.resume(debug, func() (debugserver.StopEvent, error) { return run(debug.session, thread) })
-	if wait <= 0 || !debug.waitStopped(ctx, wait) {
+	debug.command.Lock()
+	defer debug.command.Unlock()
+	// Another command may have let the process go again since.
+	if debug.isRunning() {
 		return nil, nil
 	}
 	return r.afterStop(ctx, debug)
@@ -568,6 +602,11 @@ func (r *Run) Detach(ctx context.Context) error {
 		return err
 	}
 	err = debug.session.Detach(ctx)
+	// A detach that was refused left the debugger on the process: forgetting it here left
+	// the process stopped under a debugger no tool could reach.
+	if err != nil && !debug.session.Ended() {
+		return err
+	}
 	debug.state.Lock()
 	debug.ended = true
 	debug.state.Unlock()

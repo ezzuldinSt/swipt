@@ -90,6 +90,12 @@ func (s *Session) arrive(event debugserver.StopEvent) debugserver.StopEvent {
 	s.access.Lock()
 	defer s.access.Unlock()
 	s.stop = event
+	// The stop an interrupt asked for is the signal it stops the process with. A stop for
+	// anything else, a breakpoint reached as the interrupt was sent, leaves it pending.
+	s.interrupted = s.interruptPending && event.Kind == debugserver.StopStopped && event.Reason() == debugserver.ReasonSignal
+	if s.interrupted || event.Kind != debugserver.StopStopped {
+		s.interruptPending = false
+	}
 	// The process ran: it may have loaded libraries since.
 	s.imagesChecked = false
 	s.cache.refused = false
@@ -162,17 +168,48 @@ func (s *Session) Continue(ctx context.Context) (debugserver.StopEvent, error) {
 	} else if event != nil {
 		return s.arrive(*event), nil
 	}
-	s.setInterrupted(false)
-	event, err := s.client.Continue(s.Output)
+	// A process stopped for a signal gets it as it goes on, as under LLDB: a plain continue
+	// keeps the signal from it, so an app stopped at its abort went on past it. The signals
+	// the debugger stops a process with or for are not the process's to get: SIGSTOP, which
+	// an interrupt or an attach stops it with, SIGINT and SIGTRAP (LLDB suppresses the same
+	// three, lldb/source/Plugins/Process/Utility/MacOSXSignals.cpp).
+	var event debugserver.StopEvent
+	var err error
+	if stop := s.LastStop(); stop.Kind == debugserver.StopStopped && stop.Thread != 0 && deliveredSignals(stop.SignalNumber()) {
+		event, err = s.client.ContinueWithSignal(stop.Thread, stop.SignalNumber(), s.Output)
+	} else {
+		event, err = s.client.Continue(s.Output)
+	}
 	// A signal that only tells the process something is handed to it and the process goes
 	// on: stopping for each would freeze an app whenever the system continues it.
-	for err == nil && event.Kind == debugserver.StopStopped && passedSignals[event.SignalNumber()] && event.Thread != 0 {
-		event, err = s.client.ContinueWithSignal(event.Thread, event.SignalNumber(), s.Output)
+	for err == nil && event.Kind == debugserver.StopStopped && event.Thread != 0 {
+		switch {
+		case passedSignals[event.SignalNumber()]:
+			event, err = s.client.ContinueWithSignal(event.Thread, event.SignalNumber(), s.Output)
+			continue
+		case s.atReturnTrap(event):
+			// The breakpoint calls return to is at the program's entry point, which the
+			// program itself reaches when a call was made before it began. It is no stop
+			// of anyone's.
+			event, err = s.stepOver(ctx, event.Thread, s.returnTrap)
+			if err == nil && event.Kind == debugserver.StopStopped && event.Reason() == debugserver.ReasonStep {
+				event, err = s.client.Continue(s.Output)
+			}
+			continue
+		}
+		break
 	}
 	if err != nil {
 		return debugserver.StopEvent{}, err
 	}
 	return s.arrive(event), nil
+}
+
+// atReturnTrap tells whether a thread stopped at the breakpoint calls return to, and at no
+// other breakpoint there.
+func (s *Session) atReturnTrap(event debugserver.StopEvent) bool {
+	pc := event.Registers[debugserver.RegisterPC]
+	return s.returnTrap != 0 && pc == s.returnTrap && event.Reason() == debugserver.ReasonBreakpoint && s.sites[pc] == 1 && !s.userBreakpointAt(pc)
 }
 
 // passedSignals are the signals a process gets without the debugger stopping it: the ones
@@ -181,10 +218,14 @@ func (s *Session) Continue(ctx context.Context) (debugserver.StopEvent, error) {
 // and SIGWINCH.
 var passedSignals = map[int]bool{13: true, 14: true, 16: true, 19: true, 20: true, 23: true, 26: true, 27: true, 28: true}
 
-func (s *Session) setInterrupted(value bool) {
-	s.access.Lock()
-	s.interrupted = value
-	s.access.Unlock()
+// deliveredSignals tells whether a signal the process stopped for is handed to it when it
+// goes on.
+func deliveredSignals(signal int) bool {
+	switch signal {
+	case 0, 2, 5, 17:
+		return false
+	}
+	return true
 }
 
 // Interrupted tells whether the last stop is the one Interrupt asked for.
@@ -194,10 +235,21 @@ func (s *Session) Interrupted() bool {
 	return s.interrupted
 }
 
-// Interrupt stops the running process; the Continue under way answers the stop.
+// Interrupt stops the running process; the Continue under way answers the stop. The stop it
+// asked for is told from another by arrive: the flag was set here before and cleared as a
+// continue began, so an interrupt that found no running process left it set for a later
+// stop, and one sent just before a continue began was forgotten.
 func (s *Session) Interrupt() error {
-	s.setInterrupted(true)
-	return s.client.Interrupt()
+	s.access.Lock()
+	s.interruptPending = true
+	s.access.Unlock()
+	err := s.client.Interrupt()
+	if err != nil {
+		s.access.Lock()
+		s.interruptPending = false
+		s.access.Unlock()
+	}
+	return err
 }
 
 // StepInstruction runs one instruction of a thread, the others staying stopped.
@@ -232,6 +284,18 @@ func isCall(instruction uint32) bool {
 	case instruction&0xfffff800 == 0xd63f0800: // blraaz, blrabz
 		return true
 	case instruction&0xfffff800 == 0xd73f0800: // blraa, blrab
+		return true
+	}
+	return false
+}
+
+// isReturn tells whether an instruction returns from a function: ret and the authenticated
+// forms arm64e code uses.
+func isReturn(instruction uint32) bool {
+	switch {
+	case instruction&0xfffffc1f == 0xd65f0000: // ret
+		return true
+	case instruction == 0xd65f0bff, instruction == 0xd65f0fff: // retaa, retab
 		return true
 	}
 	return false
@@ -325,6 +389,7 @@ func (s *Session) Step(ctx context.Context, thread uint64, kind StepKind) (debug
 			return debugserver.StopEvent{}, E.Cause(err, "read the instruction at 0x", strconv.FormatUint(registers.PC, 16))
 		}
 		var event debugserver.StopEvent
+		returning := isReturn(binary.LittleEndian.Uint32(code))
 		if isCall(binary.LittleEndian.Uint32(code)) && kind == StepOver {
 			// The call runs whole, with every thread, to the instruction after it.
 			event, err = s.runTo(ctx, thread, registers.PC+4, registers.SP)
@@ -349,6 +414,12 @@ func (s *Session) Step(ctx context.Context, thread uint64, kind StepKind) (debug
 		case origin.Line == 0:
 			// No lines to go by: one instruction is the step.
 			return s.asStep(event), nil
+		case here.Line == 0 && returning:
+			// The function returned to a caller that has no lines: the step ends there, as a
+			// step out does. The link register still holds this very address, so running on
+			// to it, as for a function stepped into, resumed the whole process until the
+			// caller next came by this place, if it ever did.
+			return s.asStep(event), nil
 		case here.Line == 0:
 			// In code without lines: a function the line called into, or a stub on the way
 			// to it. Stepping into it means running it to its return.
@@ -369,7 +440,7 @@ func (s *Session) Step(ctx context.Context, thread uint64, kind StepKind) (debug
 			if here.Function != origin.Function && here.Offset == 0 {
 				// At the entry of a function stepped into: go on to the end of its prologue.
 				if end := s.prologueEnd(ctx, registers.PC); end != registers.PC {
-					if event, err = s.runTo(ctx, thread, end, 0); err != nil || event.Kind != debugserver.StopStopped {
+					if event, err = s.runTo(ctx, thread, end, 0); err != nil || !stoppedAt(event, thread, end) {
 						return event, err
 					}
 				}
@@ -381,6 +452,11 @@ func (s *Session) Step(ctx context.Context, thread uint64, kind StepKind) (debug
 		}
 	}
 	return s.asStep(s.LastStop()), nil
+}
+
+// stoppedAt tells whether a thread stopped at an address.
+func stoppedAt(event debugserver.StopEvent, thread, address uint64) bool {
+	return event.Kind == debugserver.StopStopped && event.Thread == thread && event.Registers[debugserver.RegisterPC] == address
 }
 
 // asStep marks a stop that ended a step at a temporary breakpoint as the step it is.
@@ -429,7 +505,9 @@ func (s *Session) stepOut(ctx context.Context, thread uint64, registers debugser
 		return debugserver.StopEvent{}, E.New("the frame has no caller to return to")
 	}
 	event, err := s.runTo(ctx, thread, returnAddress, above)
-	if err != nil {
+	// A stop elsewhere is what it is: a trap instruction the function ran into on the way
+	// was told as the end of the step.
+	if err != nil || !stoppedAt(event, thread, returnAddress) {
 		return event, err
 	}
 	return s.asStep(event), nil

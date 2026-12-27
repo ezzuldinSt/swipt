@@ -251,6 +251,7 @@
     if (answer.run.id !== shown) {
       shown = answer.run.id;
       seen = 0;
+      next = 0;
       lines.replaceChildren();
       element("result").textContent = "";
       status = null;

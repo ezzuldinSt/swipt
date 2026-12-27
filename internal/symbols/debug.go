@@ -115,8 +115,21 @@ func (d *Debug) build() {
 				reader.SkipChildren()
 			}
 		}
-		sort.SliceStable(d.lines, func(i, j int) bool { return d.lines[i].address < d.lines[j].address })
+		orderLines(d.lines)
 		sort.SliceStable(d.functions, func(i, j int) bool { return d.functions[i].low < d.functions[j].low })
+	})
+}
+
+// orderLines sorts the rows of every sequence by address. A sequence's end is at the address
+// after its last instruction, where the next function's rows often begin. It goes before them,
+// whichever was read first: after them, it made that function's first instructions code
+// without a line.
+func orderLines(lines []lineRow) {
+	sort.SliceStable(lines, func(i, j int) bool {
+		if lines[i].address != lines[j].address {
+			return lines[i].address < lines[j].address
+		}
+		return lines[i].end && !lines[j].end
 	})
 }
 
@@ -126,6 +139,7 @@ func (d *Debug) addLines(unit *dwarf.Entry) {
 		return
 	}
 	var row dwarf.LineEntry
+	sequence := len(d.lines)
 	for {
 		if err = lines.Next(&row); err != nil {
 			if !errors.Is(err, io.EOF) {
@@ -136,6 +150,14 @@ func (d *Debug) addLines(unit *dwarf.Entry) {
 		file := ""
 		if row.File != nil {
 			file = row.File.Name
+		}
+		// Rows at the address their sequence ends at cover no code, and sorted behind that
+		// end they would stand for the code after it.
+		if row.EndSequence {
+			for len(d.lines) > sequence && d.lines[len(d.lines)-1].address >= row.Address {
+				d.lines = d.lines[:len(d.lines)-1]
+			}
+			sequence = len(d.lines) + 1
 		}
 		d.lines = append(d.lines, lineRow{address: row.Address, file: file, line: row.Line, statement: row.IsStmt, prologueEnd: row.PrologueEnd, end: row.EndSequence})
 	}
@@ -294,10 +316,18 @@ func (d *Debug) afterPrologue(address uint64) uint64 {
 		return address
 	}
 	index := sort.Search(len(d.lines), func(i int) bool { return d.lines[i].address >= address })
+	// The end of the code before the function shares its first address.
+	for index < len(d.lines) && d.lines[index].address == address && d.lines[index].end {
+		index++
+	}
 	first := -1
 	for ; index < len(d.lines) && d.lines[index].address < found.high && !d.lines[index].end; index++ {
 		row := d.lines[index]
 		if row.address == address {
+			// A function with no prologue says so at its first row.
+			if row.prologueEnd {
+				return address
+			}
 			first = row.line
 			continue
 		}

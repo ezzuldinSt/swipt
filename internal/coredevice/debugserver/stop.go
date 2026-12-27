@@ -293,13 +293,70 @@ func hexList(value string) []uint64 {
 // another goroutine, stops it.
 func (c *Client) Resume(packet string, output func(data []byte)) (StopEvent, error) {
 	conn := c.conn
-	conn.access.Lock()
-	defer conn.access.Unlock()
+	conn.access <- struct{}{}
+	defer conn.unlock()
+	// The replies of requests given up before come ahead of the stop's, and are not it.
+	if err := conn.settle(); err != nil {
+		return StopEvent{}, err
+	}
 	if err := conn.Send(packet); err != nil {
 		return StopEvent{}, E.Cause(err, "debugserver: resume")
 	}
+	c.interrupting.Lock()
+	c.interruptSent = false
 	c.resuming.Store(true)
-	defer c.resuming.Store(false)
+	c.interrupting.Unlock()
+	event, err := c.awaitStop(packet, output)
+	c.interrupting.Lock()
+	c.resuming.Store(false)
+	interrupted := c.interruptSent
+	c.interrupting.Unlock()
+	if err != nil {
+		return StopEvent{}, err
+	}
+	// An interrupt that reached debugserver after the process had stopped by itself, at a
+	// breakpoint or a fault, is answered with a stop reply of its own, which no request
+	// waits for: the next one took it for its answer, and each after it the answer of the
+	// one before. (debugserver's RNBRemote::HandlePacket_stop_process sends the last stop
+	// again when there is nothing to interrupt.) Whether this stop is the interrupt's own
+	// does not show in it for certain, so every interrupted resume looks.
+	if interrupted && event.Kind == StopStopped {
+		if err = conn.skipStrayStop(); err != nil {
+			return StopEvent{}, err
+		}
+	}
+	return event, nil
+}
+
+// strayStopLimit is how long debugserver may take to answer the request that finds a stop
+// reply no one waits for.
+const strayStopLimit = 10 * time.Second
+
+// skipStrayStop reads past a stop reply that may be on its way: it asks for the current
+// thread, whose answer cannot be taken for a stop, and drops the stops before that.
+func (c *Conn) skipStrayStop() error {
+	_ = c.conn.SetDeadline(time.Now().Add(strayStopLimit))
+	defer func() { _ = c.conn.SetDeadline(time.Time{}) }()
+	if err := c.Send("qC"); err != nil {
+		return E.Cause(err, "debugserver: send qC")
+	}
+	for {
+		reply, begun, err := c.receive()
+		if err != nil {
+			if !begun {
+				c.owed++
+			}
+			return E.Cause(err, "debugserver: read past the reply to an interrupt")
+		}
+		if len(reply) < 3 || reply[0] != 'T' && reply[0] != 'S' || !isHex(reply[1]) || !isHex(reply[2]) {
+			return nil
+		}
+	}
+}
+
+// awaitStop reads until the reply of a packet that resumed the process.
+func (c *Client) awaitStop(packet string, output func(data []byte)) (StopEvent, error) {
+	conn := c.conn
 	for {
 		reply, err := conn.Receive()
 		if err != nil {
@@ -355,9 +412,14 @@ const interruptPolls = 400
 // debugserver before it would find a stopped process and go unheard.
 func (c *Client) Interrupt() error {
 	for range interruptPolls {
+		c.interrupting.Lock()
 		if c.resuming.Load() {
-			return c.conn.Interrupt()
+			c.interruptSent = true
+			err := c.conn.Interrupt()
+			c.interrupting.Unlock()
+			return err
 		}
+		c.interrupting.Unlock()
 		time.Sleep(5 * time.Millisecond)
 	}
 	return E.New("debugserver: the process is not running, so it is not interrupted")

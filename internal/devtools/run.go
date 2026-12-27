@@ -2,6 +2,7 @@ package devtools
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -367,6 +368,10 @@ func (r *Run) streamLog(least ostrace.Level, system bool) {
 		for {
 			entry, err := stream.Next()
 			if err != nil {
+				// A record that cannot be read is skipped; the stream goes on after it.
+				if _, unreadable := errors.AsType[*ostrace.ParseError](err); unreadable {
+					continue
+				}
 				break
 			}
 			if entry.Level.Rank() < least.Rank() {
