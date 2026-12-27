@@ -201,7 +201,10 @@ func (r *Responder) serve(state *acceptState, netConn net.Conn) {
 	r.logger.Debug("pairing connection from ", netConn.RemoteAddr())
 	stopClose := context.AfterFunc(state.ctx, func() { netConn.Close() })
 	c := newConn(netConn, originDevice)
-	record, attempt, err := r.pair(state, c)
+	// A connection has this long to begin pairing. Eight that only connected and said
+	// nothing, as a port scan makes them, held every slot and kept the device out.
+	_ = netConn.SetReadDeadline(time.Now().Add(firstMessageLimit))
+	record, attempt, err := r.pair(state, c, func() { _ = netConn.SetReadDeadline(time.Time{}) })
 	if err == nil && !stopClose() {
 		err = state.ctx.Err()
 	}
@@ -219,7 +222,13 @@ func (r *Responder) serve(state *acceptState, netConn net.Conn) {
 	r.drain(c)
 }
 
-func (r *Responder) pair(state *acceptState, c *conn) (record *Record, attempt uint64, err error) {
+// firstMessageLimit is how long a connection may take to send its handshake and the first
+// message of the pairing.
+const firstMessageLimit = 10 * time.Second
+
+// pair answers a connection's pairing; begun is called once the connection has begun it, from
+// when the person is given their time with the code.
+func (r *Responder) pair(state *acceptState, c *conn, begun func()) (record *Record, attempt uint64, err error) {
 	err = r.handshake(c)
 	if err != nil {
 		return nil, 0, err
@@ -232,6 +241,7 @@ func (r *Responder) pair(state *acceptState, c *conn) (record *Record, attempt u
 	if err != nil || m1.State() != 1 {
 		return nil, 0, E.New("unexpected pair-setup M1 ", hex.EncodeToString(data))
 	}
+	begun()
 	return r.pairSetup(state, c)
 }
 

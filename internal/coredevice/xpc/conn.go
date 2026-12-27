@@ -529,6 +529,11 @@ func (c *Conn) send(ctx context.Context, body map[string]any, wantReply bool) (i
 		c.Close()
 		return 0, ctx.Err()
 	}
+	// A message that stopped part of the way, as when the service took no more data, leaves
+	// the stream in the middle of it: whatever is sent next would be read as its rest.
+	if err != nil {
+		c.fail(err)
+	}
 	return id, err
 }
 

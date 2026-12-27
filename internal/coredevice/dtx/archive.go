@@ -196,17 +196,41 @@ func UnmarshalArchive(data []byte) (any, error) {
 	if !ok {
 		return nil, E.New("dtx: missing keyed archive root reference")
 	}
-	d := archiveDecoder{objects: objects, active: make(map[plist.UID]bool), cache: make(map[plist.UID]any)}
+	d := archiveDecoder{
+		objects: objects, active: make(map[plist.UID]bool), cache: make(map[plist.UID]any),
+		budget: archiveBudgetEach*len(objects) + archiveBudgetBase,
+	}
 	return d.resolve(root)
 }
+
+// An archive's references are resolved once each, but the plain arrays and dictionaries
+// between them are built anew wherever they appear: a few hundred bytes of arrays that each
+// hold the next one twice would expand without end. The budget bounds the values built to
+// what a real archive of that many objects needs, with room; the depth bounds the recursion,
+// whose overflow of the stack no recover catches.
+const (
+	archiveBudgetEach = 64
+	archiveBudgetBase = 1 << 20
+	archiveDepth      = 10000
+)
 
 type archiveDecoder struct {
 	objects []any
 	active  map[plist.UID]bool
 	cache   map[plist.UID]any
+	budget  int
+	depth   int
 }
 
 func (d *archiveDecoder) resolve(value any) (any, error) {
+	if d.budget--; d.budget < 0 {
+		return nil, E.New("dtx: the archive expands to more values than its ", len(d.objects), " objects account for")
+	}
+	if d.depth >= archiveDepth {
+		return nil, E.New("dtx: the archive nests deeper than ", archiveDepth, " levels")
+	}
+	d.depth++
+	defer func() { d.depth-- }()
 	switch value := value.(type) {
 	case plist.UID:
 		if uint64(value) >= uint64(len(d.objects)) {

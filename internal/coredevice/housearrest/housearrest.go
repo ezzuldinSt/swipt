@@ -68,7 +68,7 @@ func vend(ctx context.Context, conn *rsd.PlistConn, bundleID string, documentsOn
 		if message == errorNotInstalled {
 			return E.Cause(ErrNotInstalled, bundleID)
 		}
-		return E.Cause(ErrRefused, strings.TrimSuffix(command, "Vend"), " of ", bundleID, ": ", message)
+		return E.Cause(ErrRefused, strings.TrimPrefix(command, "Vend"), " of ", bundleID, ": ", message)
 	}
 	if reply["Status"] != "Complete" {
 		return E.New("housearrest: unexpected reply to ", command, ": ", fmt.Sprint(reply))

@@ -56,12 +56,18 @@ type Conn struct {
 }
 
 func NewConn(ctx context.Context, conn net.Conn, handler Handler) (*Conn, error) {
+	return NewConnQueue(ctx, conn, handler, maxQueuedMessages)
+}
+
+// NewConnQueue is NewConn for a peer that answers many requests as events: the connection
+// ends once more than events of them wait to be received, or maxBufferedBytes of them.
+func NewConnQueue(ctx context.Context, conn net.Conn, handler Handler, events int) (*Conn, error) {
 	c := &Conn{
 		ctx:     ctx,
 		conn:    conn,
 		done:    make(chan struct{}),
 		writes:  make(chan writeRequest, maxQueuedMessages),
-		events:  make(chan queuedEvent, maxQueuedMessages),
+		events:  make(chan queuedEvent, max(events, maxQueuedMessages)),
 		nextID:  1,
 		pending: make(map[uint32]chan result),
 		handler: handler,

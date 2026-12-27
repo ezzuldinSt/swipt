@@ -251,6 +251,13 @@ type mismatchError struct {
 	sum, want []byte
 }
 
+// IsMismatch tells whether a verification failed because a file is there but is not the one
+// the manifest names: a damaged or cut copy, as opposed to no copy.
+func IsMismatch(err error) bool {
+	_, mismatched := errors.AsType[*mismatchError](err)
+	return mismatched
+}
+
 func (e *mismatchError) Error() string {
 	return fmt.Sprintf("imagemounter: %s does not match the build manifest (SHA-384 %s, want %s)",
 		e.path, hex.EncodeToString(e.sum[:min(8, len(e.sum))]), hex.EncodeToString(e.want[:min(8, len(e.want))]))

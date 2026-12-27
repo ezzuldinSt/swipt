@@ -131,7 +131,11 @@ func DialRemote(ctx, owner context.Context, device *coredevice.Device, pushed fu
 	if err != nil {
 		return nil, E.Cause(err, "accessibility: connect remoteAXService")
 	}
-	dtxConn, err := dtx.NewConn(owner, conn, func(event dtx.Event) (any, bool) {
+	// The service answers each request as an event, and one exchange asks for as many as a web
+	// page has elements: answers that arrive in a burst while the last ones are still being
+	// taken must wait their turn, where the default queue of 128 would end the connection,
+	// and with it every element read before.
+	dtxConn, err := dtx.NewConnQueue(owner, conn, func(event dtx.Event) (any, bool) {
 		// Accessibility Inspector answers 7 (Xcode 27.1 27A9275
 		// AccessibilityAuditDeviceManager -[XDMDevice hostApiVersion] 0x2954).
 		if event.Selector == "hostAPIVersion" {
@@ -141,7 +145,7 @@ func DialRemote(ctx, owner context.Context, device *coredevice.Device, pushed fu
 			return nil, true
 		}
 		return nil, false
-	})
+	}, answerQueue)
 	if err != nil {
 		return nil, E.Cause(err, "accessibility: initialize DTX")
 	}
@@ -557,6 +561,11 @@ func (c *RemoteClient) exchange(ctx context.Context, requests []remoteRequest) (
 	if err := c.drain(ctx, wait); err != nil {
 		return nil, err
 	}
+	// The requests go out within the time their answers get. A device that stopped reading
+	// the connection would otherwise hold the write, and the one worker every read and action
+	// waits behind, until the connection to the device ended.
+	sending, sent := context.WithTimeout(ctx, wait)
+	defer sent()
 	reads := make([]*pendingRead, 0, len(requests))
 	for _, request := range requests {
 		var translation any
@@ -585,9 +594,12 @@ func (c *RemoteClient) exchange(ctx context.Context, requests []remoteRequest) (
 		c.stateMu.Lock()
 		c.pending = append(c.pending, read)
 		c.stateMu.Unlock()
-		if err = c.conn.Notify(ctx, 0, "processDataFromHost:", data); err != nil {
-			if ctx.Err() != nil {
+		if err = c.conn.Notify(sending, 0, "processDataFromHost:", data); err != nil {
+			switch {
+			case ctx.Err() != nil:
 				err = context.Cause(ctx)
+			case sending.Err() != nil:
+				err = &StallError{PID: read.pid, Reason: F.ToString("the device took ", len(reads)-1, " of ", len(requests), " requests and no more within ", wait)}
 			}
 			c.cancel(err)
 			return nil, err

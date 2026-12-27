@@ -22,7 +22,12 @@ type plistDecoder struct {
 	values  []any
 	decoded []bool
 	active  []bool
+	depth   int
 }
+
+// plistDepth bounds how deep containers nest. CoreFoundation refuses to write more than 128
+// levels, and each level here is a frame of the stack, whose overflow no recover catches.
+const plistDepth = 512
 
 // The device writes equal objects once and references them from every place
 // they appear: a 212 KB tree push of a Wikipedia page expanded past 16 MB when
@@ -37,8 +42,10 @@ func decodeBinaryPlist(data []byte) (any, error) {
 	root := binary.BigEndian.Uint64(trailer[16:])
 	table := binary.BigEndian.Uint64(trailer[24:])
 	end := uint64(len(data) - 32)
+	// Every object takes a byte before the table at the least, which also bounds what a
+	// trailer can make this allocate.
 	if offsetSize < 1 || offsetSize > 8 || refSize < 1 || refSize > 8 || count == 0 || root >= count ||
-		table < 8 || table > end || count > (end-table)/offsetSize {
+		table < 8 || table > end || count > (end-table)/offsetSize || count > table-8 {
 		return nil, E.New("dtx: invalid binary plist trailer")
 	}
 	d := &plistDecoder{
@@ -80,8 +87,13 @@ func (d *plistDecoder) object(index uint64) (any, error) {
 	if d.active[index] {
 		return nil, E.New("dtx: cyclic binary plist reference ", index)
 	}
+	if d.depth >= plistDepth {
+		return nil, E.New("dtx: binary plist nests deeper than ", plistDepth, " levels")
+	}
 	d.active[index] = true
+	d.depth++
 	value, err := d.parse(d.offsets[index])
+	d.depth--
 	d.active[index] = false
 	if err != nil {
 		return nil, err
@@ -199,6 +211,11 @@ func (d *plistDecoder) parse(offset uint64) (any, error) {
 		}
 		return values, nil
 	case 13:
+		// Checked before the doubling, which a count near 2^63 wraps to a small number that
+		// the check in refs then passes.
+		if size > d.table/d.refSize/2 {
+			return nil, E.New("dtx: truncated binary plist container")
+		}
 		refs, err := d.refs(start, size*2)
 		if err != nil {
 			return nil, err

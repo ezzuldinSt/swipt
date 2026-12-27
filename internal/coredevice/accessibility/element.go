@@ -2,6 +2,7 @@ package accessibility
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 
 	E "github.com/sagernet/sing/common/exceptions"
@@ -331,6 +332,12 @@ func textValue(value any) string {
 		}
 		return "0"
 	case uint64:
+		// The decoder reads every integer as unsigned, and a negative number is written in
+		// eight bytes with its sign: one past the largest signed value is that, not a count
+		// of 18 digits.
+		if value > math.MaxInt64 {
+			return strconv.FormatInt(int64(value), 10)
+		}
 		return strconv.FormatUint(value, 10)
 	case int64:
 		return strconv.FormatInt(value, 10)

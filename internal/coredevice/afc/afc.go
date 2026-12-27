@@ -398,6 +398,12 @@ func (c *Client) Upload(path string, source io.Reader) error {
 	if err != nil {
 		return err
 	}
-	_, err = io.CopyBuffer(file, source, make([]byte, chunkLength))
-	return E.Errors(err, file.Close())
+	// The source is hidden behind a plain reader: a file's own WriteTo would be used in place
+	// of the buffer, and writes 32 KiB a request where this writes a chunk.
+	_, err = io.CopyBuffer(file, struct{ io.Reader }{source}, make([]byte, chunkLength))
+	if err = E.Errors(err, file.Close()); err != nil {
+		// A part of a file is of no use to anyone; on a connection that died this fails too.
+		_ = c.Remove(path)
+	}
+	return err
 }

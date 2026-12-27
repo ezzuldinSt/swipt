@@ -25,6 +25,9 @@ type Screen struct {
 const (
 	remoteProbeDepth     = 2
 	webSearchResultLimit = 10000
+	// answerQueue is how many answers may wait to be taken: those of the largest exchange, a
+	// request for every result of a web search, with room for the pushes between them.
+	answerQueue = webSearchResultLimit + 2048
 )
 
 // WebKit's search with AXVisibleOnly answered the objects around the

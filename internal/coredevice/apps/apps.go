@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
-	"syscall"
 
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -281,12 +280,19 @@ func Processes(ctx context.Context, device *coredevice.Device) ([]Process, error
 // processIdentifier (idevice d32c818,
 // idevice/src/services/core_device/app_service.rs:343-359).
 func Kill(ctx context.Context, device *coredevice.Device, pid uint64) error {
-	err := Signal(ctx, device, pid, int(syscall.SIGKILL))
-	if featureError, isFeatureError := errors.AsType[*coredevice.FeatureError](err); isFeatureError && featureError.CausedBy("NSPOSIXErrorDomain", int64(syscall.ESRCH)) {
+	err := Signal(ctx, device, pid, signalKill)
+	if featureError, isFeatureError := errors.AsType[*coredevice.FeatureError](err); isFeatureError && featureError.CausedBy("NSPOSIXErrorDomain", darwinNoSuchProcess) {
 		return nil
 	}
 	return err
 }
+
+// The device speaks Darwin's numbers, whatever the host's are: Go's syscall.ESRCH is a
+// made-up value on Windows, which no device answers.
+const (
+	signalKill          = 9
+	darwinNoSuchProcess = 3
+)
 
 // Signal sends a process a Unix signal by its Darwin number.
 func Signal(ctx context.Context, device *coredevice.Device, pid uint64, signal int) error {
