@@ -155,19 +155,25 @@ const (
 )
 
 var (
-	labelFace     font.Face
-	labelFaceOnce sync.Once
+	labelFont     *opentype.Font
+	labelFontOnce sync.Once
 )
 
-// face is Go Regular at 20 pixels, standing in for the system font CoreText draws.
+// face is Go Regular at 20 pixels, standing in for the system font CoreText draws. Each grid
+// gets a face of its own: a face keeps the glyph it draws in buffers of its own, so two grids
+// drawn at once through one face wrote over each other's, and panicked.
 func face() font.Face {
-	labelFaceOnce.Do(func() {
-		parsed, err := opentype.Parse(goregular.TTF)
-		if err == nil {
-			labelFace, _ = opentype.NewFace(parsed, &opentype.FaceOptions{Size: 20, DPI: 72, Hinting: font.HintingFull})
-		}
+	labelFontOnce.Do(func() {
+		labelFont, _ = opentype.Parse(goregular.TTF)
 	})
-	return labelFace
+	if labelFont == nil {
+		return nil
+	}
+	made, err := opentype.NewFace(labelFont, &opentype.FaceOptions{Size: 20, DPI: 72, Hinting: font.HintingFull})
+	if err != nil {
+		return nil
+	}
+	return made
 }
 
 // GridLabel is a time in milliseconds as the grid labels it, m:ss.mmm.

@@ -56,6 +56,10 @@ func (s *unitStream) Listen(listener func(*feed.AccessUnit)) func() {
 	return func() { s.feed.RemoveListener(identifier) }
 }
 
+func (s *unitStream) Ended() <-chan struct{} {
+	return s.lease.Ended()
+}
+
 func (s *unitStream) RequestKeyFrame() {
 	s.lease.RequestKeyFrame()
 }

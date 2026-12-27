@@ -60,6 +60,8 @@ type UnitStream interface {
 	// Listen calls listener with every access unit on the feed's decoding goroutine, which it
 	// must not hold up, until the answered function is called.
 	Listen(listener func(*feed.AccessUnit)) func()
+	// Ended is closed when the stream ends; no unit comes after it.
+	Ended() <-chan struct{}
 	RequestKeyFrame()
 	Release()
 }

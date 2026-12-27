@@ -179,8 +179,19 @@ func (s *ServerSession) stopWriter() {
 	}
 }
 
+// signInLimit is how long a viewer may take to sign in once it sent its version.
+const signInLimit = 5 * time.Minute
+
+// versionLimit is how long a viewer may take to send its version; tests shorten it.
+var versionLimit = 15 * time.Second
+
 func (s *ServerSession) handshake() error {
 	options := &s.server.options
+	// A connection that says nothing gives its place among those signing in back: a few of
+	// them, as a port scan makes, kept every viewer out for good. The version comes at once;
+	// what follows may wait for the person who types a password.
+	_ = s.conn.SetDeadline(time.Now().Add(versionLimit))
+	defer func() { _ = s.conn.SetDeadline(time.Time{}) }()
 	_, err := io.WriteString(s.conn, serverVersion)
 	if err != nil {
 		return err
@@ -189,6 +200,7 @@ func (s *ServerSession) handshake() error {
 	if err != nil {
 		return E.Cause(err, "read the viewer's version")
 	}
+	_ = s.conn.SetDeadline(time.Now().Add(signInLimit))
 	var version ProtocolVersion
 	_, err = fmt.Sscanf(string(banner), "RFB %03d.%03d\n", &version.Major, &version.Minor)
 	if err != nil || !version.apple() {

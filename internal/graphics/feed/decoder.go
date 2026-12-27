@@ -140,11 +140,17 @@ func (d *frameDecoder) decode(unit *AccessUnit) bool {
 		}
 		d.waiting = false
 	}
+	// Without a decoder this unit is not decoded, so the wait for a key frame begins again
+	// and one is asked for. A key frame that came without its parameter sets, the first of a
+	// stream whose packet of them was lost, ended the wait before, and with no decoder made
+	// and nothing asking, no frame came until something else asked for a key frame.
 	if d.codec == nil && d.format != nil && !d.makeCodec(d.format) {
+		d.waiting = true
 		return true
 	}
 	if d.codec == nil || d.format == nil {
-		return false
+		d.waiting = true
+		return true
 	}
 	d.buffer = annexB(d.buffer, unit, d.format)
 	if len(d.buffer) == 0 {

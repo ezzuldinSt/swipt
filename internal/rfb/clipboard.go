@@ -107,6 +107,9 @@ func parsePasteboardArchive(archive []byte) (*Clipboard, error) {
 			item.Flavors = append(item.Flavors, flavor)
 		}
 		clipboard.Items = append(clipboard.Items, item)
+		if len(clipboard.Items) > 4096 {
+			return nil, E.New("rfb: pasteboard with more than 4096 items")
+		}
 	}
 	if reader.err != nil {
 		return nil, E.Cause(reader.err, "parse pasteboard")

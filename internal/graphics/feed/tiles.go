@@ -252,7 +252,19 @@ func (c *composer) place(p *picture, unit *AccessUnit, height int) error {
 	y := unit.Band * p.height
 	if b.surface != nil {
 		if err := b.surface.place(p.surface, y); err != nil {
-			return err
+			// A decoder made anew after an error decodes on a device of its own, and base is
+			// still of the one before, where no band of the new one can go: the frame begins
+			// again on this band's device. Left as it was, base was made anew only at the next
+			// band, without this one, and no frame came until this band changed again.
+			c.close()
+			if b, err = blankLike(p, p.width, height); err != nil {
+				return err
+			}
+			c.base, c.bandHeight = b, p.height
+			b.fullRange, b.matrix, b.primaries, b.transfer, b.time = p.fullRange, p.matrix, p.primaries, p.transfer, p.time
+			if err = b.surface.place(p.surface, y); err != nil {
+				return err
+			}
 		}
 	} else {
 		placeRows(b, p, y)

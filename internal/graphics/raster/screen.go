@@ -264,6 +264,18 @@ func NewSearch(argumentData json.RawMessage, templates []*Image, env Env) (*Sear
 	return newSearch(&call{method: "screen.find", arguments: parsed, objects: objects, env: env}, 0)
 }
 
+// CompilePattern makes the expression a script's regular expression is matched with. The
+// script wrote it for JavaScript, whose syntax Go reads differently in places: the engine
+// sets this to a translator that writes one as the other, or refuses what Go cannot match.
+// Compiled as it was, a lookahead failed as a plain error and \s or \b matched other text
+// than the script meant.
+var CompilePattern = func(source, flags string) (*regexp.Regexp, error) {
+	if strings.Contains(flags, "i") {
+		source = "(?i)" + source
+	}
+	return regexp.Compile(source)
+}
+
 func newSearch(c *call, first int) (*Search, error) {
 	var targets []any
 	images := first
@@ -273,13 +285,11 @@ func newSearch(c *call, first int) (*Search, error) {
 			if !ok {
 				return nil, failure(NameType, "graphics: a text target needs a pattern")
 			}
-			source := pattern
-			if flags, _ := entry.string("flags"); strings.Contains(flags, "i") {
-				source = "(?i)" + pattern
-			}
-			expression, err := regexp.Compile(source)
+			flags, _ := entry.string("flags")
+			expression, err := CompilePattern(pattern, flags)
 			if err != nil {
-				return nil, failureCause(NameError, err, "graphics: compile the pattern ", strconv.Quote(pattern))
+				return nil, failure(NameType, "graphics: the pattern /", pattern, "/", flags, " uses what this search cannot match (", err.Error(),
+					"); search for a string or a simpler pattern, or match the lines of recognizeText() yourself")
 			}
 			targets = append(targets, &textTarget{pattern: pattern, expression: expression})
 			continue

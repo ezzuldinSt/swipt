@@ -137,6 +137,9 @@ func ReadText(ctx context.Context, img Image, options TextOptions) (*Text, error
 
 // pixels covers rect, in points, with whole pixels, as -[SWImageNode pixelRectInSpace:into:error:].
 func (s space) pixels(rect [4]float64) (image.Rectangle, error) {
+	if s.region != nil {
+		return s.region(rect)
+	}
 	unitX, unitY := float64(s.width)/s.frame[2], float64(s.height)/s.frame[3]
 	left := math.Floor(math.Max((rect[0]-s.frame[0])*unitX, 0) + 1e-6)
 	top := math.Floor(math.Max((rect[1]-s.frame[1])*unitY, 0) + 1e-6)

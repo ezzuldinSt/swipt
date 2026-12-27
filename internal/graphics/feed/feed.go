@@ -296,9 +296,9 @@ func (f *Feed) Acquire(ctx context.Context) (*Lease, error) {
 		f.access.Lock()
 	}
 	if f.screen != nil {
-		geometry := f.geometry
+		geometry, running := f.geometry, f.session
 		f.access.Unlock()
-		return &Lease{feed: f, geometry: geometry}, nil
+		return &Lease{feed: f, session: running, geometry: geometry}, nil
 	}
 	f.opening = true
 	opening := newSession(f)
@@ -326,7 +326,7 @@ func (f *Feed) Acquire(ctx context.Context) (*Lease, error) {
 	f.failure = nil
 	f.replaceLatestLocked(nil)
 	opening.start(opened)
-	return &Lease{feed: f, geometry: f.geometry}, nil
+	return &Lease{feed: f, session: opening, geometry: f.geometry}, nil
 }
 
 // Prewarm opens the stream in the background when it is closed, so the next lease finds it
@@ -530,6 +530,7 @@ func (f *Feed) frameAfter(ctx context.Context, previous int64, until time.Time) 
 // screen.waitForStable and screen.find as a raster.Feed.
 type Lease struct {
 	feed     *Feed
+	session  *session
 	geometry Geometry
 	access   sync.Mutex
 	sequence int64
@@ -552,6 +553,15 @@ var _ raster.Feed = (*Lease)(nil)
 // Geometry is the screen as it was when the stream opened.
 func (l *Lease) Geometry() Geometry {
 	return l.geometry
+}
+
+// Ended is closed when the stream the lease was given ends, as when the device goes. Latest
+// and Next open another by themselves; whoever only listens for units has to ask for one.
+func (l *Lease) Ended() <-chan struct{} {
+	if l.session == nil {
+		return nil
+	}
+	return l.session.done
 }
 
 // RequestKeyFrame asks the device for a keyframe.

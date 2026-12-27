@@ -43,6 +43,12 @@ const (
 	flagChanged     = 4
 	outgoing        = 64
 	socketReadLimit = 4096
+	// streamRetry is how long a socket whose stream did not open stays before it closes for
+	// the page to try again, and writeLimit how long one message may take to send.
+	streamRetry = 2 * time.Second
+	writeLimit  = 10 * time.Second
+	// endedNotice is how long the socket stays after its stream ended, for the page to be told.
+	endedNotice = 200 * time.Millisecond
 	// keyFrameGap is the least time between the keyframes a page asks the device for.
 	keyFrameGap = 500 * time.Millisecond
 )
@@ -104,6 +110,14 @@ func (v *viewer) socket(w http.ResponseWriter, r *http.Request) {
 		units, err := v.options.Units(ctx)
 		if err != nil {
 			s.send(ctx, map[string]any{"t": "error", "message": "the screen: " + err.Error()})
+			// The page connects again when its socket closes, and that is how it gets the
+			// stream once it opens: kept open, this socket had none for good, and the page
+			// showed the error until it was loaded again.
+			select {
+			case <-time.After(streamRetry):
+			case <-ctx.Done():
+			}
+			return
 		} else {
 			defer units.Release()
 			s.units = units
@@ -114,6 +128,21 @@ func (v *viewer) socket(w http.ResponseWriter, r *http.Request) {
 				"pixelWidth": geometry.Width, "pixelHeight": geometry.Height,
 			})
 			defer units.Listen(s.unit)()
+			// A stream that ends, as when the phone goes out of reach, sends nothing more,
+			// and the page kept its last picture as if the screen stood still. The socket
+			// closes with it: the page then connects again, and opens a stream again.
+			go func() {
+				select {
+				case <-units.Ended():
+					s.send(ctx, map[string]any{"t": "error", "message": "the screen's stream ended; connecting again"})
+					select {
+					case <-time.After(endedNotice):
+					case <-ctx.Done():
+					}
+					cancel()
+				case <-ctx.Done():
+				}
+			}()
 		}
 	}
 	s.read(ctx)
@@ -130,7 +159,12 @@ func (s *socket) write(ctx context.Context, cancel context.CancelFunc) {
 			if message.sample {
 				binary.BigEndian.PutUint64(message.data[24:], math.Float64bits(clock.Now()))
 			}
-			if err := s.conn.Write(ctx, message.kind, message.data); err != nil {
+			// A page that reads nothing, as one whose computer sleeps, is let go: its write
+			// would wait without end, with the stream held open for it.
+			writing, done := context.WithTimeout(ctx, writeLimit)
+			err := s.conn.Write(writing, message.kind, message.data)
+			done()
+			if err != nil {
 				return
 			}
 		}
@@ -179,7 +213,11 @@ func (s *socket) unit(unit *feed.AccessUnit) {
 		}
 		return
 	case feed.RelayWaiting:
-		s.askKeyFrame()
+		// A page that takes nothing gets no key frame either: asking for one twice a second
+		// for as long as it stalls made every other viewer and the decoder pay for them.
+		if len(s.out) < cap(s.out) {
+			s.askKeyFrame()
+		}
 		return
 	}
 	complete := clock.Now()

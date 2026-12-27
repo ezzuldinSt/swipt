@@ -15,17 +15,25 @@ type Image struct {
 	Scale float64
 	// Frame is where Pixels lie, in points; zero places them at the origin at Scale.
 	Frame [4]float64
+	// Place maps a position in pixels to the image's space, and Region answers the whole
+	// pixels a rectangle of that space covers. They are for an image whose pixels do not lie
+	// along the axes of its space, as those of a turned image: Frame is only the box around
+	// it, and placing through it put what was read on the wrong axis. Nil places through Frame.
+	Place  func(x, y float64) [2]float64
+	Region func(rect [4]float64) (image.Rectangle, error)
 }
 
 type space struct {
 	frame         [4]float64
 	scale         float64
 	width, height int
+	place         func(x, y float64) [2]float64
+	region        func(rect [4]float64) (image.Rectangle, error)
 }
 
 func (i Image) space() space {
 	bounds := i.Pixels.Bounds()
-	s := space{frame: i.Frame, scale: i.Scale, width: bounds.Dx(), height: bounds.Dy()}
+	s := space{frame: i.Frame, scale: i.Scale, width: bounds.Dx(), height: bounds.Dy(), place: i.Place, region: i.Region}
 	width, height := float64(s.width), float64(s.height)
 	if s.frame[2] <= 0 || s.frame[3] <= 0 {
 		if s.scale <= 0 {
@@ -40,6 +48,9 @@ func (i Image) space() space {
 
 // point places a position in pixels, from the top left of the pixels, in points.
 func (s space) point(x, y float64) [2]float64 {
+	if s.place != nil {
+		return s.place(x, y)
+	}
 	return [2]float64{s.frame[0] + x*s.frame[2]/float64(s.width), s.frame[1] + y*s.frame[3]/float64(s.height)}
 }
 

@@ -232,10 +232,19 @@ func enumerateDecoders(subtype windows.GUID) ([]decoderCandidate, error) {
 	} {
 		var activates **comObject
 		var count uint32
-		args := guidArguments(&categoryVideoDecoder)
-		args = append(args, uintptr(pass.flags), uintptr(unsafe.Pointer(&input)), 0,
-			uintptr(unsafe.Pointer(&activates)), uintptr(unsafe.Pointer(&count)))
-		if err := check("MFTEnumEx", procedureCall(procMFTEnumEx, args...)); err != nil {
+		// The addresses are converted in the call itself, which is what moves the three to
+		// the heap: kept as numbers in a slice first, they stayed on the stack, and a stack
+		// that moved before the call left Media Foundation writing where it had been.
+		var result hresult
+		if runtime.GOARCH == "amd64" {
+			result = procedureCall(procMFTEnumEx, uintptr(unsafe.Pointer(&categoryVideoDecoder)), uintptr(pass.flags),
+				uintptr(unsafe.Pointer(&input)), 0, uintptr(unsafe.Pointer(&activates)), uintptr(unsafe.Pointer(&count)))
+		} else {
+			words := (*[2]uint64)(unsafe.Pointer(&categoryVideoDecoder))
+			result = procedureCall(procMFTEnumEx, uintptr(words[0]), uintptr(words[1]), uintptr(pass.flags),
+				uintptr(unsafe.Pointer(&input)), 0, uintptr(unsafe.Pointer(&activates)), uintptr(unsafe.Pointer(&count)))
+		}
+		if err := check("MFTEnumEx", result); err != nil {
 			failure = err
 			continue
 		}

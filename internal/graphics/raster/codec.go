@@ -24,6 +24,13 @@ func isHEIF(data []byte) bool {
 	return len(data) >= 12 && string(data[4:8]) == "ftyp" && slices.Contains(heifBrands, string(data[8:12]))
 }
 
+// The largest image decoded: 128 megapixels is half a gigabyte of pixels, well past a camera's
+// largest photo.
+const (
+	decodeSide   = 16384
+	decodePixels = 1 << 27
+)
+
 // Decode reads PNG, JPEG, GIF, BMP, TIFF or WebP bytes as an Image. Only the header is read
 // now; the pixels are decoded when a call first needs them, as ImageIO does. A scale above 0
 // overrides the density the file records; timestamp is in milliseconds, or NaN.
@@ -34,6 +41,12 @@ func Decode(data []byte, scale, timestamp float64) (*Image, error) {
 	config, _, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil || config.Width <= 0 || config.Height <= 0 {
 		return nil, failure(NameData, "graphics: the bytes are not an image")
+	}
+	// A header's word is all there is for the size, and the decoders allocate by it: 65 bytes
+	// that claim a million pixels a side ended the process, out of memory, which no recover
+	// catches.
+	if config.Width > decodeSide || config.Height > decodeSide || config.Width*config.Height > decodePixels {
+		return nil, failure(NameData, "graphics: the image is ", config.Width, " by ", config.Height, " pixels, more than can be decoded (", decodeSide, " a side, ", decodePixels>>20, " megapixels)")
 	}
 	found := readMetadata(data)
 	width, height := config.Width, config.Height

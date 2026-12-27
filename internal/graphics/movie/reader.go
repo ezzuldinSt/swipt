@@ -91,6 +91,15 @@ func (f *File) Close() error {
 
 // ReadSample reads a sample's NAL units.
 func (f *File) ReadSample(track *Track, sample Sample) ([][]byte, error) {
+	// The sample table's word for a size is checked against the file before memory is taken
+	// by it: a table that claims gigabytes for a sample ended the process, out of memory.
+	info, err := f.file.Stat()
+	if err != nil {
+		return nil, E.Cause(err, "read a sample")
+	}
+	if sample.Size < 0 || sample.Offset < 0 || sample.Offset > info.Size() || int64(sample.Size) > info.Size()-sample.Offset {
+		return nil, E.New("read a sample: ", sample.Size, " bytes at ", sample.Offset, " lie outside the file of ", info.Size(), " bytes")
+	}
 	data := make([]byte, sample.Size)
 	if _, err := f.file.ReadAt(data, sample.Offset); err != nil {
 		return nil, E.Cause(err, "read a sample")

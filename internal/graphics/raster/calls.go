@@ -516,6 +516,7 @@ func callScreenFind(c *call) (any, error) {
 	}
 	for {
 		if c.ctx.Err() != nil {
+			frame.Release()
 			return nil, aborted()
 		}
 		hit, err := search.Check(c.ctx, frame)

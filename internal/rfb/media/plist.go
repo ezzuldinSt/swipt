@@ -123,7 +123,7 @@ func decodeBinaryPlist(data []byte) (any, error) {
 	tableOffset := binary.BigEndian.Uint64(trailer[24:32])
 	if offsetSize < 1 || offsetSize > 8 || objectSize < 1 || objectSize > 8 ||
 		objectCount == 0 || objectCount > 1<<16 || topObject >= objectCount ||
-		tableOffset+objectCount*uint64(offsetSize) > uint64(len(data)-32) {
+		tableOffset > uint64(len(data)-32) || objectCount*uint64(offsetSize) > uint64(len(data)-32)-tableOffset {
 		return nil, E.New("media: invalid binary property list trailer: offset size ", offsetSize, ", reference size ", objectSize,
 			", ", objectCount, " objects, top object ", topObject, ", offset table at ", tableOffset, " of ", len(data)-32, " bytes")
 	}

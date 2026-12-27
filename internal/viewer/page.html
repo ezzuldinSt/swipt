@@ -380,6 +380,12 @@
     const at = now();
     if (at < errorUntil || !socket || socket.readyState !== WebSocket.OPEN) return;
     if (mode === "jpeg") {
+      // The frames turn with the device, and the size they are drawn at and touches are
+      // counted in has to turn with them.
+      if (jpegSize && image.naturalWidth > 0 && (image.naturalWidth > image.naturalHeight) !== (jpegSize.width > jpegSize.height)) {
+        jpegSize = { ...jpegSize, width: jpegSize.height, height: jpegSize.width };
+        fit();
+      }
       say("Live (JPEG)");
       return;
     }

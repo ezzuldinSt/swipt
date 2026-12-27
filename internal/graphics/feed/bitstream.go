@@ -470,7 +470,11 @@ func readSPS(nal []byte) (*spsInfo, bool) {
 		r.skip(1)
 	}
 	count := int(r.ue())
-	if r.bad || count > 64 || s.width <= 0 || s.height <= 0 || s.log2Ctb > 6 || s.log2MinCb > s.log2Ctb || s.chromaFormat > 3 {
+	// The order count's width and the picture's size are bounded as H.265 bounds them (16 bits,
+	// and no level reaches 16384 a side): they size a shift, a division and the tables of a
+	// picture's blocks further on, on a goroutine whose panic would end the process.
+	if r.bad || count > 64 || s.width <= 0 || s.height <= 0 || s.log2Ctb > 6 || s.log2MinCb > s.log2Ctb || s.chromaFormat > 3 ||
+		s.log2MaxPOC > 16 || s.width > 16384 || s.height > 16384 {
 		return nil, false
 	}
 	for index := range count {

@@ -165,7 +165,9 @@ func (d *Depacketizer) Push(packet []byte, arrival float64, done []*AccessUnit) 
 	d.hasSequence = true
 	d.lastSequence = sequence
 	if d.current != nil && d.current.RTPTimestamp != timestamp {
-		if d.fragment != nil {
+		// A packet lost between two pictures may have been the last of the one before as much
+		// as the first of this one: both are damaged.
+		if d.fragment != nil || gap {
 			d.current.Damaged = true
 			d.fragment = nil
 		}

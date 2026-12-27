@@ -4,7 +4,6 @@ package feed
 
 import (
 	"fmt"
-	"runtime"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -109,16 +108,6 @@ func check(operation string, hr hresult) error {
 		return &mfError{operation: operation, status: hr}
 	}
 	return nil
-}
-
-// guidArguments passes a GUID by value: x64 passes a 16-byte structure by reference, ARM64 in
-// two registers.
-func guidArguments(guid *windows.GUID) []uintptr {
-	if runtime.GOARCH == "amd64" {
-		return []uintptr{uintptr(unsafe.Pointer(guid))}
-	}
-	words := (*[2]uint64)(unsafe.Pointer(guid))
-	return []uintptr{uintptr(words[0]), uintptr(words[1])}
 }
 
 // procedureCall calls an exported function that answers an HRESULT; a missing one answers
