@@ -87,6 +87,10 @@ func (c *Client) Images(ctx context.Context) ([]Image, error) {
 	if err := c.requestJSON(ctx, `jGetLoadedDynamicLibrariesInfos:{"fetch_all_solibs":true}`, &raw); err != nil {
 		return nil, err
 	}
+	return raw.images(), nil
+}
+
+func (raw *jsonImages) images() []Image {
 	images := make([]Image, 0, len(raw.Images))
 	for _, it := range raw.Images {
 		image := Image{LoadAddress: it.LoadAddress, Path: it.Pathname, UUID: strings.ToUpper(it.UUID)}
@@ -95,5 +99,5 @@ func (c *Client) Images(ctx context.Context) ([]Image, error) {
 		}
 		images = append(images, image)
 	}
-	return images, nil
+	return images
 }

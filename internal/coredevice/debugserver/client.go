@@ -261,6 +261,80 @@ func (c *Client) ReadMemory(ctx context.Context, address uint64, length int) ([]
 	return out, nil
 }
 
+// MemoryRange is a run of a process's memory.
+type MemoryRange struct {
+	Address uint64
+	Length  int
+}
+
+const (
+	// manyInFlight and manyBytes bound the reads ReadMany has under way at once: enough to
+	// keep a slow link busy, few enough that the requests never fill it.
+	manyInFlight = 256
+	manyBytes    = 2 << 20
+)
+
+// Process is a process held by a debugserver, as whoever only reads it reaches it: through a
+// client, or through the relay another debugger uses.
+type Process interface {
+	// Ask sends a request and answers its reply, or the error it reports.
+	Ask(ctx context.Context, packet string) (string, error)
+	// ReadMany reads several ranges of memory, each as far as it can be read.
+	ReadMany(ctx context.Context, ranges []MemoryRange) ([][]byte, error)
+}
+
+// Ask sends a request and answers its reply, or the error it reports.
+func (c *Client) Ask(ctx context.Context, packet string) (string, error) {
+	return c.conn.Request(ctx, packet)
+}
+
+// ReadMany reads several ranges of memory in as few round trips as their length allows. A
+// range that cannot be read to its end is answered as far as it was, which may be nothing.
+func (c *Client) ReadMany(ctx context.Context, ranges []MemoryRange) ([][]byte, error) {
+	if c.conn.acknowledged {
+		return nil, E.New("debugserver: memory is read in bulk once acknowledgements are off")
+	}
+	out := make([][]byte, len(ranges))
+	type piece struct{ index, length int }
+	var requests []string
+	var pieces []piece
+	bytes := 0
+	short := make([]bool, len(ranges))
+	flush := func() error {
+		if len(requests) == 0 {
+			return nil
+		}
+		replies, err := c.conn.Batch(ctx, requests)
+		if err != nil {
+			return err
+		}
+		for index, reply := range replies {
+			it := pieces[index]
+			if short[it.index] || replyError(requests[index], reply) != nil {
+				short[it.index] = true
+				continue
+			}
+			out[it.index] = append(out[it.index], reply...)
+			short[it.index] = len(reply) < it.length
+		}
+		requests, pieces, bytes = requests[:0], pieces[:0], 0
+		return nil
+	}
+	for index, it := range ranges {
+		for at := 0; at < it.Length; at += memoryChunk {
+			length := min(it.Length-at, memoryChunk)
+			requests = append(requests, "x"+strconv.FormatUint(it.Address+uint64(at), 16)+","+strconv.FormatInt(int64(length), 16))
+			pieces = append(pieces, piece{index, length})
+			if bytes += length; len(requests) >= manyInFlight || bytes >= manyBytes {
+				if err := flush(); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	return out, flush()
+}
+
 const (
 	// memoryChunk is the most one memory read asks for, under debugserver's PacketSize of
 	// 0x20000 even when every byte is escaped.
