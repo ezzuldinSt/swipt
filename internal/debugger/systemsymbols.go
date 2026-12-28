@@ -56,6 +56,7 @@ type cacheState struct {
 	checked, present bool
 	base, size       uint64
 	path             string
+	uuid             string
 	symbols          *symbols.CacheSymbols
 	// local is a whole symbols file on this computer, when there is one for the cache.
 	local       *os.File
@@ -85,10 +86,27 @@ func (s *Session) sharedCache(ctx context.Context) bool {
 		return s.cache.present
 	}
 	s.cache.checked = true
-	reply, err := s.client.Conn().Request(ctx, "jGetSharedCacheInfo:{}")
-	if err != nil {
-		// A process that has not started yet may tell none: it is asked again after it ran.
+	// A process that has not started yet tells none: it is asked again after it ran.
+	info, found, err := readSharedCache(ctx, s.client)
+	if err != nil || !found {
 		return false
+	}
+	s.cache.base, s.cache.size, s.cache.path, s.cache.uuid = info.base, info.size, info.path, info.uuid
+	s.cache.symbols = symbols.NewCacheSymbols(filepath.Join(s.cache.folder, info.uuid))
+	s.cache.present = true
+	return true
+}
+
+type sharedCacheInfo struct {
+	base, size uint64
+	path, uuid string
+}
+
+// readSharedCache asks debugserver where a process's shared cache is and which it is.
+func readSharedCache(ctx context.Context, process debugserver.Process) (cache sharedCacheInfo, found bool, err error) {
+	reply, err := process.Ask(ctx, "jGetSharedCacheInfo:{}")
+	if err != nil {
+		return cache, false, err
 	}
 	var info struct {
 		Base    uint64 `json:"shared_cache_base_address"`
@@ -98,17 +116,14 @@ func (s *Session) sharedCache(ctx context.Context) bool {
 		None    bool   `json:"no_shared_cache"`
 		Private bool   `json:"shared_cache_private_cache"`
 	}
-	if json.Unmarshal([]byte(reply), &info) != nil || info.None || info.Base == 0 || info.UUID == "" {
-		return false
+	if reads := json.Unmarshal([]byte(reply), &info) == nil; !reads || info.None || info.Base == 0 || info.UUID == "" {
+		return cache, false, nil
 	}
 	if info.Size == 0 {
 		// Older debugservers tell no size: every library above the base is tried.
 		info.Size = ^uint64(0) - info.Base
 	}
-	s.cache.base, s.cache.size, s.cache.path = info.Base, info.Size, info.Path
-	s.cache.symbols = symbols.NewCacheSymbols(filepath.Join(s.cache.folder, strings.ToUpper(info.UUID)))
-	s.cache.present = true
-	return true
+	return sharedCacheInfo{base: info.Base, size: info.Size, path: info.Path, uuid: strings.ToUpper(info.UUID)}, true, nil
 }
 
 // systemName names the local symbol of a shared cache library an address is in: address is

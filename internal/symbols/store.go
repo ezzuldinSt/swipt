@@ -13,6 +13,7 @@ import (
 	"time"
 
 	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/swipt-automation/swipt/internal/sharedfile"
 )
 
 // Store knows the builds on this computer by their UUID: for each, the binary with its
@@ -188,9 +189,29 @@ func mayBeBinary(path string, entry fs.DirEntry) bool {
 	return strings.Contains(filepath.ToSlash(path), ".dSYM/Contents/Resources/DWARF/")
 }
 
+// Refresh looks again at the files of the builds the store knows, for the ones built anew at
+// the same place since: a build has another identifier each time.
+func (s *Store) Refresh() {
+	paths := make(map[string]bool)
+	for _, build := range s.Builds() {
+		for _, path := range []string{build.Binary, build.Debug} {
+			// What the store itself took out of an archive does not change.
+			if path != "" && (s.directory == "" || !strings.HasPrefix(path, s.directory)) {
+				paths[path] = true
+			}
+		}
+	}
+	for path := range paths {
+		_, _ = s.addFile(path, func(Build) {})
+	}
+	s.access.Lock()
+	defer s.access.Unlock()
+	s.saveLocked()
+}
+
 // addFile registers one Mach-O file, as a binary, as debug information or as both.
 func (s *Store) addFile(path string, note func(Build)) (bool, error) {
-	file, err := os.Open(path)
+	file, err := sharedfile.Open(path)
 	if err != nil {
 		return false, err
 	}
@@ -387,7 +408,7 @@ func sameBuild(kept, fresh, uuid string) bool {
 	if err != nil || have.Size() != want.Size() {
 		return false
 	}
-	file, err := os.Open(kept)
+	file, err := sharedfile.Open(kept)
 	if err != nil {
 		return false
 	}
@@ -397,7 +418,7 @@ func sameBuild(kept, fresh, uuid string) bool {
 }
 
 func openFile(path, uuid string) *Binary {
-	file, err := os.Open(path)
+	file, err := sharedfile.Open(path)
 	if err != nil {
 		return nil
 	}

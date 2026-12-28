@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -161,6 +162,78 @@ func (c *CacheSymbols) Lookup(source CacheSource, library, address uint64) (name
 	return displayName(name), start, true
 }
 
+// FileRange is a run of bytes of a file.
+type FileRange struct {
+	Offset int64
+	Length int
+}
+
+// PartsReader reads several parts of a file at once, which over a slow link takes as long as
+// one. A part that cannot be read whole is answered as far as it was.
+type PartsReader func(parts []FileRange) ([][]byte, error)
+
+func (r PartsReader) ReadAt(p []byte, offset int64) (int, error) {
+	parts, err := r([]FileRange{{offset, len(p)}})
+	if err != nil {
+		return 0, err
+	}
+	n := copy(p, parts[0])
+	if n < len(p) {
+		return n, io.ErrUnexpectedEOF
+	}
+	return n, nil
+}
+
+// AllOf reads every local symbol of several libraries with its name, for a debugger that
+// wants them in files. A library is named by the offset of its header, as for Lookup, and
+// the names it has are nearly all together in the pool.
+func (c *CacheSymbols) AllOf(read PartsReader, libraries []uint64) (map[uint64][]Symbol, error) {
+	c.access.Lock()
+	defer c.access.Unlock()
+	if err := c.load(func() (io.ReaderAt, error) { return read, nil }); err != nil {
+		return nil, err
+	}
+	out := make(map[uint64][]Symbol, len(libraries))
+	var present []uint64
+	var parts []FileRange
+	for _, library := range libraries {
+		// A library the file does not list has no local symbols.
+		out[library] = nil
+		if entry, found := c.entry(library); found && entry.count > 0 && entry.count <= cacheSymbolsOfALibrary {
+			present = append(present, library)
+			parts = append(parts, FileRange{c.symbols + int64(entry.start)*nlistSize, int(entry.count) * nlistSize})
+		}
+	}
+	tables, err := read(parts)
+	if err != nil {
+		return nil, err
+	}
+	lists := make([][]Symbol, len(present))
+	pools := make([]FileRange, len(present))
+	for index := range present {
+		if len(tables[index]) == 0 {
+			return nil, E.New("a library's local symbols could not be read")
+		}
+		lists[index], pools[index] = SymbolEntries(tables[index]), FileRange{c.names, int(c.namesSize)}
+	}
+	if err = NameAll(lists, pools, read); err != nil {
+		return nil, err
+	}
+	for index, library := range present {
+		out[library] = slices.DeleteFunc(lists[index], func(symbol Symbol) bool { return symbol.Name == "" || symbol.Name == redactedName })
+	}
+	return out, nil
+}
+
+// entry finds a library in the table of libraries.
+func (c *CacheSymbols) entry(library uint64) (cacheLibrary, bool) {
+	index := sort.Search(len(c.libraries), func(i int) bool { return c.libraries[i].offset >= library })
+	if index == len(c.libraries) || c.libraries[index].offset != library {
+		return cacheLibrary{}, false
+	}
+	return c.libraries[index], true
+}
+
 // load reads the table of libraries: from the folder, else from the symbols file, which is
 // then written to the folder.
 func (c *CacheSymbols) load(open CacheSource) error {
@@ -256,11 +329,10 @@ func (c *CacheSymbols) table(open CacheSource, library uint64) *cacheTable {
 	if table, found := c.tables[library]; found {
 		return table
 	}
-	index := sort.Search(len(c.libraries), func(i int) bool { return c.libraries[i].offset >= library })
-	if index == len(c.libraries) || c.libraries[index].offset != library {
+	entry, found := c.entry(library)
+	if !found {
 		return nil
 	}
-	entry := c.libraries[index]
 	table := &cacheTable{known: make(map[uint32]string)}
 	base := filepath.Join(c.folder, strconv.FormatUint(library, 16))
 	wanted := int(entry.count) * nlistSize

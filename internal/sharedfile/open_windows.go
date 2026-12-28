@@ -1,6 +1,4 @@
-//go:build windows && (!darwin || !cgo)
-
-package movie
+package sharedfile
 
 import (
 	"os"
@@ -8,9 +6,10 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// openShared opens a file for reading that others may still rename or delete, as they may on
-// macOS, so a recording being read can be deleted.
-func openShared(path string) (*os.File, error) {
+// Open opens a file for reading that others may still rename, replace or delete, as they may
+// anywhere else, so a recording being read can be deleted and an app built again while its
+// symbols are in use.
+func Open(path string) (*os.File, error) {
 	name, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: path, Err: err}

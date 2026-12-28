@@ -285,22 +285,27 @@ func (b *Binary) Symbols(names bool) ([]Symbol, error) {
 			return nil, E.Cause(err, "read the string table")
 		}
 	}
-	out := make([]Symbol, 0, b.symbolCount)
-	for index := range int(b.symbolCount) {
-		entry := table[index*nlistSize:]
-		nameOffset, kind, address := binary.LittleEndian.Uint32(entry), entry[4], binary.LittleEndian.Uint64(entry[8:])
+	out := SymbolEntries(table)
+	if names {
+		NameSymbols(out, stringTable, 0)
+	}
+	return out, nil
+}
+
+// SymbolEntries reads the defined symbols of a symbol table's entries, sorted by address and
+// without their names.
+func SymbolEntries(table []byte) []Symbol {
+	out := make([]Symbol, 0, len(table)/nlistSize)
+	for ; len(table) >= nlistSize; table = table[nlistSize:] {
+		nameOffset, kind, address := binary.LittleEndian.Uint32(table), table[4], binary.LittleEndian.Uint64(table[8:])
 		// Debugging entries and the ones defined elsewhere name no address of this binary.
 		if kind&nlistStab != 0 || kind&nlistType != nlistInSect || address == 0 {
 			continue
 		}
-		symbol := Symbol{Address: address, nameOffset: nameOffset}
-		if names && int(nameOffset) < len(stringTable) {
-			symbol.Name = cString(stringTable[nameOffset:])
-		}
-		out = append(out, symbol)
+		out = append(out, Symbol{Address: address, nameOffset: nameOffset})
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Address < out[j].Address })
-	return out, nil
+	return out
 }
 
 // namesLimit bounds the part of the string table LoadNames reads at once.
@@ -310,32 +315,18 @@ const namesLimit = 24 << 20
 // string table they span: a library of the shared cache keeps its names together in the
 // cache's one table.
 func (b *Binary) LoadNames(symbols []Symbol) error {
-	low, high := ^uint32(0), uint32(0)
-	for _, symbol := range symbols {
-		if symbol.Name != "" || symbol.nameOffset >= b.stringSize {
-			continue
-		}
-		low, high = min(low, symbol.nameOffset), max(high, symbol.nameOffset)
-	}
-	if low > high {
+	span := b.NameSpan(symbols)
+	if span.Size == 0 {
 		return nil
 	}
-	// The last name runs past its offset; a mangled name is a few hundred bytes at most.
-	end := min(uint64(high)+1024, uint64(b.stringSize))
-	if end-uint64(low) > namesLimit {
-		return E.New("the symbol names span ", end-uint64(low), " bytes of the string table")
+	if span.Size > namesLimit {
+		return E.New("the symbol names span ", span.Size, " bytes of the string table")
 	}
-	data := make([]byte, end-uint64(low))
-	if n, err := b.reader.ReadAt(data, int64(b.stringOffset)+int64(low)); err != nil && n < len(data)-1024 {
+	data := make([]byte, span.Size)
+	if n, err := b.reader.ReadAt(data, int64(b.stringOffset)+int64(span.Offset)); err != nil && n < len(data)-1024 {
 		return E.Cause(err, "read the symbol names")
 	}
-	for index := range symbols {
-		symbol := &symbols[index]
-		if symbol.Name != "" || symbol.nameOffset < low || symbol.nameOffset > high {
-			continue
-		}
-		symbol.Name = cString(data[symbol.nameOffset-low:])
-	}
+	NameSymbols(symbols, data, span.Offset)
 	return nil
 }
 

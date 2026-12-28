@@ -11,6 +11,7 @@ import (
 	"slices"
 
 	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/swipt-automation/swipt/internal/sharedfile"
 )
 
 // Codec is how the video track is compressed.
@@ -73,7 +74,7 @@ type File struct {
 
 // Open reads the sample tables of the first video track of a QuickTime or MPEG-4 file.
 func Open(path string) (*File, error) {
-	file, err := openShared(path)
+	file, err := sharedfile.Open(path)
 	if err != nil {
 		return nil, err
 	}

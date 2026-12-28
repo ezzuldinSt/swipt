@@ -62,6 +62,8 @@ type callState struct {
 	functions map[string]uint64
 	selectors map[string]uint64
 	classes   map[string]uint64
+	// patience is how long a call may run that is known to take longer than others.
+	patience time.Duration
 	// depth counts the calls under way: what a call does to name where it stopped must not
 	// call into the process again.
 	depth int
@@ -188,7 +190,7 @@ func (s *Session) Call(ctx context.Context, thread, function uint64, arguments .
 	arrived := func(event debugserver.StopEvent) bool {
 		return event.Kind == debugserver.StopStopped && event.Thread == thread && event.Registers[debugserver.RegisterPC] == trap
 	}
-	deadline := time.NewTimer(callTimeout)
+	deadline := time.NewTimer(max(callTimeout, s.calls.patience))
 	defer deadline.Stop()
 	// The thread runs alone first, so the rest of the process stays as it stopped. A
 	// function that waits for a lock another thread holds does not finish that way: after a
