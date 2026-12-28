@@ -6,6 +6,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -408,7 +409,7 @@ func (l *LLDB) forgetReplay() {
 		return
 	}
 	defer l.capturing.Unlock()
-	if len(l.remotes) == 0 || l.run == nil {
+	if l.run == nil || len(l.remotes) == 0 && l.replay == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -421,4 +422,23 @@ func (l *LLDB) forgetReplay() {
 	stop := context.AfterFunc(ctx, func() { files.Close() })
 	defer stop()
 	l.forgetCaptures(files)
+	if l.replay == nil {
+		return
+	}
+	names, _ := files.ReadDirectory("/tmp")
+	for _, name := range names {
+		if ofEngine(name, l.run.PID) {
+			// It is empty: one with something in it is not removed this way.
+			_ = files.Remove(path.Join("/tmp", name))
+		}
+	}
 }
+
+// ofEngine tells the folder that the engine makes for itself in the app's: named by a UUID, the
+// process and a time.
+func ofEngine(name string, pid uint64) bool {
+	parts := engineFolder.FindStringSubmatch(name)
+	return parts != nil && parts[1] == strconv.FormatUint(pid, 10)
+}
+
+var engineFolder = regexp.MustCompile(`^[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}-([0-9]+)-[0-9A-F]{16}$`)

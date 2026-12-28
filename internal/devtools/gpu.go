@@ -504,7 +504,7 @@ func (c *gpuCapture) until(ctx context.Context, function string, wait time.Durat
 	}
 	if !now.Running {
 		// That it runs already may be told a moment later than it does.
-		if _, err := c.ask(ctx, "continue"); err != nil && !strings.Contains(err.Error(), "Process is running") {
+		if _, err := c.ask(ctx, "continue"); err != nil && !runsAlready(err) {
 			return err
 		}
 	}
@@ -542,10 +542,16 @@ func (c *gpuCapture) stopped(ctx, waiting context.Context, stops int) (lldb.Stat
 			return after, nil
 		}
 		stops = after.Stops
-		if _, err := c.ask(ctx, "continue"); err != nil && !strings.Contains(err.Error(), "Process is running") {
+		if _, err := c.ask(ctx, "continue"); err != nil && !runsAlready(err) {
 			return after, err
 		}
 	}
+}
+
+// runsAlready tells whether LLDB refused to let the app go on because it does: that it stopped
+// for a moment, or goes on again, is told a little later than it happens.
+func runsAlready(err error) bool {
+	return strings.Contains(err.Error(), "Process is running") || strings.Contains(err.Error(), "process already running")
 }
 
 // halfStep tells a stop in the middle of what LLDB does by itself. One that somebody asked for is
