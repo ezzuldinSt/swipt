@@ -30,6 +30,10 @@ const (
 // pymobiledevice3/dtx/service.py:534-536).
 type Int32 int32
 
+// Int64 is an argument passed as the number itself, for a method that takes a long: an
+// archived one arrives as the address of an object.
+type Int64 int64
+
 type message struct {
 	identifier   uint32
 	conversation uint32
@@ -56,6 +60,8 @@ type messageReader struct {
 	reader    io.Reader
 	fragments map[messageKey]*assembly
 	buffered  int
+	// most bounds a message, and maxMessageSize does when it is 0.
+	most uint32
 }
 
 func (r *messageReader) read() (message, error) {
@@ -78,7 +84,11 @@ func (r *messageReader) read() (message, error) {
 			channel:      int32(le.Uint32(header[24:28])),
 			flags:        le.Uint32(header[28:32]),
 		}
-		if headerSize < fragmentHeaderSize || headerSize > 4096 || count == 0 || count > maxFragmentCount || index >= count || size == 0 || size > maxMessageSize || m.flags&^uint32(1) != 0 {
+		sizeMost, countMost, bufferedMost := uint32(maxMessageSize), uint16(maxFragmentCount), maxBufferedBytes
+		if r.most > 0 {
+			sizeMost, countMost, bufferedMost = r.most, math.MaxUint16, max(maxBufferedBytes, int(r.most))
+		}
+		if headerSize < fragmentHeaderSize || headerSize > 4096 || count == 0 || count > countMost || index >= count || size == 0 || size > sizeMost || m.flags&^uint32(1) != 0 {
 			return message{}, E.New("invalid fragment header")
 		}
 		if m.flags&1 != 0 && (m.identifier == 0 || m.conversation == math.MaxUint32) {
@@ -89,7 +99,7 @@ func (r *messageReader) read() (message, error) {
 		}
 		key := messageKey{m.identifier, m.conversation, m.channel}
 		if count > 1 && index == 0 {
-			if size < payloadHeaderSize || r.fragments[key] != nil || len(r.fragments) >= maxQueuedMessages || r.buffered+int(size) > maxBufferedBytes {
+			if size < payloadHeaderSize || r.fragments[key] != nil || len(r.fragments) >= maxQueuedMessages || r.buffered+int(size) > bufferedMost {
 				return message{}, E.New("invalid or excessive fragment assembly")
 			}
 			r.fragments[key] = &assembly{message: m, parts: make([][]byte, count-1), total: int(size)}
@@ -229,6 +239,11 @@ func encodeArguments(args []any) ([]byte, error) {
 		if number, isInt32 := arg.(Int32); isInt32 {
 			data = binary.LittleEndian.AppendUint32(data, 3)
 			data = binary.LittleEndian.AppendUint32(data, uint32(number))
+			continue
+		}
+		if number, isInt64 := arg.(Int64); isInt64 {
+			data = binary.LittleEndian.AppendUint32(data, 6)
+			data = binary.LittleEndian.AppendUint64(data, uint64(number))
 			continue
 		}
 		var encoded []byte

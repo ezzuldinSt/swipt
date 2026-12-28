@@ -133,8 +133,8 @@ func (e *archiveEncoder) collection(value reflect.Value) (plist.UID, error) {
 	if value.Kind() != reflect.Map && value.Kind() != reflect.Slice && value.Kind() != reflect.Array {
 		return 0, E.New("dtx: unsupported archive value ", value.Type())
 	}
-	if value.Kind() == reflect.Map && value.Type().Key().Kind() != reflect.String {
-		return 0, E.New("dtx: archive dictionary keys must be strings")
+	if value.Kind() == reflect.Map && value.Type().Key().Kind() != reflect.String && !value.Type().Key().ConvertibleTo(reflect.TypeFor[int64]()) {
+		return 0, E.New("dtx: archive dictionary keys must be strings or numbers")
 	}
 	object := make(map[string]any)
 	uid := e.append(object)

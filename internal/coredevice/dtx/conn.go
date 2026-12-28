@@ -62,6 +62,15 @@ func NewConn(ctx context.Context, conn net.Conn, handler Handler) (*Conn, error)
 // NewConnQueue is NewConn for a peer that answers many requests as events: the connection
 // ends once more than events of them wait to be received, or maxBufferedBytes of them.
 func NewConnQueue(ctx context.Context, conn net.Conn, handler Handler, events int) (*Conn, error) {
+	return newConn(ctx, conn, handler, events, 0)
+}
+
+// NewConnLarge is NewConn for a peer that answers with messages of up to most bytes.
+func NewConnLarge(ctx context.Context, conn net.Conn, handler Handler, most uint32) (*Conn, error) {
+	return newConn(ctx, conn, handler, maxQueuedMessages, most)
+}
+
+func newConn(ctx context.Context, conn net.Conn, handler Handler, events int, most uint32) (*Conn, error) {
 	c := &Conn{
 		ctx:     ctx,
 		conn:    conn,
@@ -79,7 +88,7 @@ func NewConnQueue(ctx context.Context, conn net.Conn, handler Handler, events in
 		c.fail(err)
 		return nil, err
 	}
-	go c.readLoop()
+	go c.readLoop(most)
 	go c.writeLoop()
 	return c, nil
 }
@@ -258,7 +267,9 @@ func (c *Conn) writeLoop() {
 			if err == nil {
 				err = writeMessage(c.conn, request.message)
 			}
-			if contextErr := request.ctx.Err(); contextErr != nil {
+			// A message that is out is out: its sender may have its answer already, and be through
+			// with its context.
+			if contextErr := request.ctx.Err(); err != nil && contextErr != nil {
 				err = contextErr
 			}
 			c.access.Lock()
@@ -276,8 +287,8 @@ func (c *Conn) writeLoop() {
 	}
 }
 
-func (c *Conn) readLoop() {
-	r := messageReader{reader: c.conn, fragments: make(map[messageKey]*assembly)}
+func (c *Conn) readLoop(most uint32) {
+	r := messageReader{reader: c.conn, fragments: make(map[messageKey]*assembly), most: most}
 	for {
 		m, err := r.read()
 		if err == nil {

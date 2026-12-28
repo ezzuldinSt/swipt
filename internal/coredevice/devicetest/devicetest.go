@@ -1,12 +1,15 @@
 // Package devicetest connects tests to a device listed by usbmuxd, as the
 // device tests of accessibility and tunnel do. A test that calls Connect runs
 // only with SWIPT_DEVICE_NETWORK=1 set, and SWIPT_DEVICE_UDID picks the
-// device when several are listed.
+// device when several are listed. SWIPT_DEVICE_ADDRESS, with the device's own
+// identifier, reaches one usbmuxd does not list, as on a network that passes no
+// Bonjour.
 package devicetest
 
 import (
 	"context"
 	"net"
+	"net/netip"
 	"os"
 	"slices"
 	"strings"
@@ -30,6 +33,9 @@ func Connect(t *testing.T, ctx context.Context) *coredevice.Device {
 		t.Fatal(err)
 	}
 	udid := os.Getenv("SWIPT_DEVICE_UDID")
+	if address, err := netip.ParseAddr(os.Getenv("SWIPT_DEVICE_ADDRESS")); err == nil && udid != "" {
+		listed = []usbmuxd.Device{{UDID: udid, Address: address}}
+	}
 	listed = slices.DeleteFunc(listed, func(it usbmuxd.Device) bool { return udid != "" && !strings.EqualFold(it.UDID, udid) })
 	if len(listed) == 0 {
 		t.Fatal("no device listed")
