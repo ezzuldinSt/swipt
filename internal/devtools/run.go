@@ -3,6 +3,8 @@ package devtools
 import (
 	"context"
 	"errors"
+	"maps"
+	"net"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -14,8 +16,12 @@ import (
 	"github.com/swipt-automation/swipt/internal/coredevice"
 	"github.com/swipt-automation/swipt/internal/coredevice/apps"
 	"github.com/swipt-automation/swipt/internal/coredevice/crashreports"
+	"github.com/swipt-automation/swipt/internal/coredevice/debugserver"
 	"github.com/swipt-automation/swipt/internal/coredevice/ostrace"
+	"github.com/swipt-automation/swipt/internal/gputrace"
+	"github.com/swipt-automation/swipt/internal/lldb"
 	"github.com/swipt-automation/swipt/internal/symbols"
+	"github.com/swipt-automation/swipt/internal/views"
 )
 
 // Host is the device as the manager uses it.
@@ -34,13 +40,31 @@ type Manager struct {
 	// SystemSymbols is where the names of the system libraries' local symbols are kept as
 	// the debugger reads them from the device; empty leaves them unnamed.
 	SystemSymbols string
-	logger        logger.ContextLogger
-	ctx           context.Context
+	// Graphs is the folder memory graphs are saved in; empty saves none.
+	Graphs string
+	// Captures is the folder captures of the GPU's work are saved in; empty makes none.
+	Captures string
+	// dialDebugserver connects to the device's debugserver for a run.
+	dialDebugserver func(ctx context.Context, run *Run) (net.Conn, error)
+	logger          logger.ContextLogger
+	ctx             context.Context
 
 	access   sync.Mutex
 	runs     []*Run
 	sequence int
 	bridges  []*LLDBBridge
+	// blocks are what is kept of shared caches' memory, by the files they are in.
+	blocks map[string]*debugserver.Blocks
+	// swiftModules are the folders of compiled Swift modules being filled.
+	swiftModules map[string]bool
+	// trace is the capture that was opened last.
+	opened sync.Mutex
+	trace  *gputrace.Trace
+	// lldb runs LLDB for the sessions that use it.
+	lldb lldb.Host
+	// condition is what the device is made to act like.
+	conditioning sync.Mutex
+	condition    *heldCondition
 }
 
 // runsKept is how many runs the manager keeps, the ended ones included.
@@ -50,6 +74,12 @@ const runsKept = 8
 // the names of the system libraries' local symbols, by shared cache.
 const systemSymbolsFolder = "System"
 
+// graphsFolder is the folder beside the symbols that memory graphs are saved in.
+const graphsFolder = "MemoryGraphs"
+
+// capturesFolder is the folder beside them for captures of the GPU's work.
+const capturesFolder = "GPUCaptures"
+
 // New makes a manager for a device. The symbols are kept in a directory, and ctx ends the
 // runs with the server.
 func New(ctx context.Context, host Host, symbolsDirectory string, contextLogger logger.ContextLogger) *Manager {
@@ -57,8 +87,11 @@ func New(ctx context.Context, host Host, symbolsDirectory string, contextLogger 
 		contextLogger = logger.NOP()
 	}
 	m := &Manager{host: host, Symbols: symbols.NewStore(symbolsDirectory), logger: contextLogger, ctx: ctx}
+	m.dialDebugserver = func(ctx context.Context, run *Run) (net.Conn, error) { return debugserver.DialProxy(ctx, run.device) }
 	if symbolsDirectory != "" {
 		m.SystemSymbols = filepath.Join(symbolsDirectory, systemSymbolsFolder)
+		m.Graphs = filepath.Join(filepath.Dir(symbolsDirectory), graphsFolder)
+		m.Captures = filepath.Join(filepath.Dir(symbolsDirectory), capturesFolder)
 	}
 	return m
 }
@@ -79,6 +112,13 @@ type StartOptions struct {
 	// SystemLog keeps the log entries of Apple's own subsystems too. Without it only their
 	// errors and faults are kept: the frameworks log a great deal as an app runs.
 	SystemLog bool
+	// WithoutDiagnostics leaves out what a launch under a debugger has as in Xcode: the check
+	// that the interface is only used on the main thread, whose findings the app prints, and
+	// the record of where the work of dispatch queues was given to them.
+	WithoutDiagnostics bool
+	// GPU has Metal give the app devices whose work can be captured: see Run.CaptureGPU. It
+	// makes Metal slower, so it is only for a run that is to capture.
+	GPU bool
 	// suspended leaves the process stopped at its first instruction for a debugger outside
 	// the manager to take.
 	suspended bool
@@ -116,8 +156,16 @@ type Run struct {
 	// recent holds the texts lately printed and logged, to drop the copy of a line that
 	// comes both ways: NSLog writes to the standard error and to the log.
 	recentOutput, recentLog []recentLine
+	// views is the interface as it was taken last.
+	views *views.Hierarchy
+	// gauges are what the app uses as it runs, once somebody has asked for them.
+	gauges gauges
+	// memory is the app's memory as it was looked at last.
+	memory memory
 
 	debug *debugState
+	// lldb is LLDB on the process, instead of the debugger of our own.
+	lldb *LLDB
 }
 
 type recentLine struct {
@@ -184,7 +232,7 @@ func (m *Manager) Start(ctx context.Context, options StartOptions) (*Run, error)
 	// since the device tells no status of a process that has ended already, as one that
 	// exits at once would have.
 	pid, err := apps.LaunchWith(ctx, run.device, apps.LaunchOptions{
-		BundleID: options.Bundle, Arguments: options.Arguments, Environment: options.Environment,
+		BundleID: options.Bundle, Arguments: options.Arguments, Environment: options.environment(),
 		TerminateExisting: true, StartStopped: true, Stdio: stdio,
 	})
 	if err != nil {
@@ -220,6 +268,35 @@ func (m *Manager) Start(ctx context.Context, options StartOptions) (*Run, error)
 	}
 	go run.waitEnd(monitor)
 	return run, nil
+}
+
+// diagnosticLibraries are the libraries of iOS Xcode has an app load that it runs.
+const (
+	insertedLibraries   = "DYLD_INSERT_LIBRARIES"
+	diagnosticLibraries = "/usr/lib/libMainThreadChecker.dylib:/usr/lib/libBacktraceRecording.dylib"
+	// The recording asks for the libdispatch that tells of its queues, which is beside the
+	// ordinary one.
+	libraryPath         = "DYLD_LIBRARY_PATH"
+	introspectionFolder = "/usr/lib/system/introspection"
+)
+
+// environment is what the process gets, with the diagnostics of a debugged one.
+func (o StartOptions) environment() map[string]string {
+	environment := maps.Clone(o.Environment)
+	if environment == nil {
+		environment = make(map[string]string)
+	}
+	if o.GPU {
+		environment[captureVariable] = "1"
+	}
+	if _, own := environment[insertedLibraries]; own || !o.Debug && !o.suspended || o.WithoutDiagnostics {
+		return environment
+	}
+	environment[insertedLibraries] = diagnosticLibraries
+	if _, own := environment[libraryPath]; !own {
+		environment[libraryPath] = introspectionFolder
+	}
+	return environment
 }
 
 func logLevel(name string) (*ostrace.Level, error) {
@@ -275,14 +352,19 @@ func (m *Manager) Runs() []*Run {
 // Close ends every run's hold on the device; a process under a debugger is let go.
 func (m *Manager) Close() {
 	m.access.Lock()
-	runs, bridges := m.runs, m.bridges
-	m.runs, m.bridges = nil, nil
+	runs, bridges, blocks := m.runs, m.bridges, m.blocks
+	m.runs, m.bridges, m.blocks = nil, nil, nil
 	m.access.Unlock()
 	for _, run := range runs {
 		run.close()
 	}
 	for _, bridge := range bridges {
 		bridge.Close()
+	}
+	m.lldb.Close()
+	m.forgetCondition()
+	for _, kept := range blocks {
+		kept.Close()
 	}
 }
 
@@ -416,6 +498,10 @@ func (r *Run) streamLog(least ostrace.Level, system bool) {
 
 // waitEnd waits for the process to end, then looks for its crash report.
 func (r *Run) waitEnd(monitor *apps.TerminationMonitor) {
+	if r.device == nil {
+		// A process of a simulated device: whoever debugs it tells its end.
+		return
+	}
 	var termination apps.Termination
 	var err error
 	if monitor != nil {
@@ -542,7 +628,7 @@ type Status struct {
 func (r *Run) Status() Status {
 	r.access.Lock()
 	status := Status{ID: r.ID, Bundle: r.Bundle, PID: r.PID, Started: r.Started.Format(time.RFC3339), State: "running", Outcome: r.outcome, Crash: r.crash, Last: r.log.last()}
-	ended, debug := r.ended, r.debug
+	ended, debug, l := r.ended, r.debug, r.lldb
 	r.access.Unlock()
 	switch {
 	case ended:
@@ -550,6 +636,11 @@ func (r *Run) Status() Status {
 	case debug != nil:
 		status.Debugger = true
 		if debug.isHeld() {
+			status.State = "stopped"
+		}
+	case l != nil:
+		status.Debugger = true
+		if state, _ := l.current().State(); state.Stop != nil {
 			status.State = "stopped"
 		}
 	}
@@ -611,6 +702,12 @@ func (r *Run) Stop(ctx context.Context) error {
 func (r *Run) close() {
 	r.once.Do(func() {
 		r.debugClose()
+		r.access.Lock()
+		l := r.lldb
+		r.access.Unlock()
+		if l != nil {
+			go l.Close()
+		}
 		r.cancel()
 		r.release()
 	})

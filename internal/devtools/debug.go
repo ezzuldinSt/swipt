@@ -125,33 +125,23 @@ func (r *Run) startDebugger(ctx context.Context, launched bool, breakpoints []st
 	}
 	thread := stop.Thread
 	if entry, err := session.EntryAddress(ctx); err == nil && entry != 0 {
-		marker, err := session.AddBreakpoint(ctx, 0, "0x"+strconv.FormatUint(entry, 16))
-		if err == nil {
-			// An app that never reaches its entry point, as one the system holds back, is
-			// stopped when the caller gives up: the wait had no end otherwise, with the
-			// commands' turn held through it.
-			gaveUp := context.AfterFunc(ctx, func() { _ = session.Interrupt() })
-			event, err := session.Continue(ctx)
-			gaveUp()
-			_ = session.RemoveBreakpoint(context.WithoutCancel(ctx), marker.ID)
-			if err != nil {
-				return err
+		event, reached, err := session.RunToEntry(ctx)
+		switch {
+		case err != nil:
+			return err
+		case event.Kind != debugserver.StopStopped:
+			r.finish(event.Text())
+			return nil
+		case !reached:
+			// Something stopped the process before its entry point: one of the breakpoints,
+			// or a fault while it loaded. It stays stopped for a look.
+			r.noteStop(ctx, debug)
+			for _, spec := range later {
+				r.log.add(KindState, "breakpoint not set yet: "+spec, nil)
 			}
-			if event.Kind != debugserver.StopStopped {
-				r.finish(event.Text())
-				return nil
-			}
-			thread = event.Thread
-			if event.Registers[debugserver.RegisterPC] != entry {
-				// Something stopped the process before its entry point: one of the
-				// breakpoints, or a fault while it loaded. It stays stopped for a look.
-				r.noteStop(ctx, debug)
-				for _, spec := range later {
-					r.log.add(KindState, "breakpoint not set yet: "+spec, nil)
-				}
-				return nil
-			}
+			return nil
 		}
+		thread = event.Thread
 	}
 	for _, spec := range later {
 		if _, err := session.AddBreakpoint(ctx, thread, spec); err != nil {
