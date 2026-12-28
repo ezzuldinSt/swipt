@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Swipt GPU</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f5f5f4; --panel: #ffffff; --fg: #262626; --muted: #7a7a78; --edge: #d9d9d5; --accent: #2f6fd6;
+    --error: #b33a2e; --field: #ffffff; --hover: #ecece9; --root: #1d6b4f;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #181818; --panel: #1f1f1f; --fg: #e6e6e6; --muted: #8a8a8a; --edge: #353535; --accent: #6ea8fe; --error: #f08a7e; --field: #262626; --hover: #2c2c2c; --root: #6fcfa8; }
+  }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font: 12px system-ui, sans-serif; }
+  body { display: flex; flex-direction: column; overflow: hidden; }
+  [hidden] { display: none !important; }
+  header { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 10px; border-bottom: 1px solid var(--edge); }
+  button { height: 26px; padding: 0 9px; font: inherit; color: var(--fg); background: var(--panel); border: 1px solid var(--edge); border-radius: 8px; cursor: pointer; }
+  button:hover:not(:disabled) { background: var(--hover); }
+  button:disabled { color: var(--muted); cursor: default; }
+  button.on { color: var(--accent); }
+  button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  input[type=text] { height: 26px; box-sizing: border-box; padding: 0 8px; font: inherit; color: var(--fg); background: var(--field); border: 1px solid var(--edge); border-radius: 8px; min-width: 0; }
+  #title { color: var(--muted); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  main { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(280px, 1.5fr) minmax(260px, 1.2fr) minmax(240px, 1fr); }
+  #replayed { flex: none; max-height: 60%; overflow: auto; }
+  #replayed:not(:empty) { border-bottom: 1px solid var(--edge); }
+  section { min-width: 0; min-height: 0; display: flex; flex-direction: column; border-left: 1px solid var(--edge); }
+  section:first-child { border-left: none; }
+  .bar { flex: none; display: flex; gap: 6px; padding: 6px 10px; border-bottom: 1px solid var(--edge); }
+  .bar input { flex: 1; }
+  .list { flex: 1; min-height: 0; overflow: auto; }
+  h2 { margin: 0; padding: 8px 10px 4px; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+  .row { display: block; width: 100%; height: auto; box-sizing: border-box; padding: 3px 10px; border: none; border-radius: 0; background: none; text-align: left; overflow-wrap: anywhere; line-height: 1.4; }
+  div.row { cursor: default; }
+  div.row:hover { background: none; }
+  .row.on { background: color-mix(in srgb, var(--accent) 16%, transparent); }
+  .row.head { font-weight: 600; padding-top: 8px; }
+  .row.pass { font-weight: 600; }
+  .row .place { display: block; color: var(--accent); }
+  .row.quiet { color: var(--muted); }
+  .source .row { font: 11px ui-monospace, "Cascadia Mono", Consolas, Menlo, monospace; white-space: pre-wrap; padding-top: 0; padding-bottom: 0; }
+  .picture { display: block; margin: 4px 10px 10px; max-width: calc(100% - 20px); min-width: 96px; image-rendering: pixelated; border: 1px solid var(--edge); border-radius: 8px;
+    background: repeating-conic-gradient(var(--edge) 0% 25%, transparent 0% 50%) 0 0 / 16px 16px; }
+  .hint { color: var(--muted); padding: 10px; }
+  .row .time { float: right; margin-left: 8px; font-weight: 400; color: var(--muted); font-variant-numeric: tabular-nums; }
+  #timeline { flex: none; padding: 8px 10px; border-bottom: 1px solid var(--edge); max-height: 180px; overflow: auto; }
+  .lane { position: relative; height: 34px; margin-bottom: 6px; border-radius: 6px; background: var(--panel); border: 1px solid var(--edge); }
+  .lane span { position: absolute; left: 6px; top: 1px; font-size: 10px; color: var(--muted); pointer-events: none; }
+  .bit { position: absolute; height: 8px; min-width: 2px; padding: 0; border: none; border-radius: 2px; background: var(--accent); }
+  .bit:hover:not(:disabled) { background: var(--accent); filter: brightness(1.2); }
+  .bit.pixels { background: var(--root); }
+  .bit.pixels:hover:not(:disabled) { background: var(--root); }
+  .bit.on { outline: 2px solid var(--fg); }
+  .keys { display: flex; gap: 14px; margin-bottom: 6px; color: var(--muted); font-size: 11px; }
+  .keys i { display: inline-block; width: 10px; height: 8px; border-radius: 2px; margin-right: 5px; background: var(--accent); }
+  .keys i.pixels { background: var(--root); }
+  select { height: 26px; max-width: 420px; min-width: 0; font: inherit; color: var(--fg); background: var(--field); border: 1px solid var(--edge); border-radius: 8px; }
+  select:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  #note { flex: none; padding: 4px 10px; min-height: 16px; border-top: 1px solid var(--edge); color: var(--muted); }
+  #note.error { color: var(--error); }
+  @media (max-width: 760px) { main { grid-template-columns: 1fr; grid-auto-rows: minmax(220px, 1fr); overflow: auto; } section { border-left: none; border-top: 1px solid var(--edge); } }
+</style>
+</head>
+<body>
+<header>
+  <button id="back" title="Back to the console">Console</button>
+  <button id="frame" title="Capture the next frame the app draws with Metal; it stands still for some seconds">Capture a frame</button>
+  <button id="second" title="Capture all the app has the GPU do for a second">Capture a second</button>
+  <select id="captures" title="The saved captures" hidden></select>
+  <button id="times" title="Replay the capture on the device and measure how long the GPU takes for each pass" hidden>Time the passes</button>
+  <span id="title"></span>
+</header>
+<div id="timeline" hidden></div>
+<main>
+  <section>
+    <div class="bar">
+      <input type="text" id="filter" placeholder="Call, label or file" spellcheck="false">
+      <button id="all" title="Show every call, not only those that have the GPU do something">Every call</button>
+      <button id="objects" title="Show the buffers, textures, pipelines and so on">Objects</button>
+    </div>
+    <div class="list" id="tree"></div>
+  </section>
+  <section><div class="bar"><button id="before" title="Replay the capture on the device up to the chosen call, without it" disabled>Before this call</button><button id="after" title="Replay the capture on the device through the chosen call" disabled>After this call</button></div><div id="replayed"></div><h2>Call</h2><div class="list" id="call"><div class="hint">Choose a call to see how it is set up and what led to it.</div></div></section>
+  <section><h2>Object</h2><div class="list" id="object"><div class="hint">Choose a texture, a buffer or a pipeline.</div></div></section>
+</main>
+<div id="note"></div>
+<script>
+(() => {
+  const token = {{.Token}}, base = {{.Base}};
+  const run = new URLSearchParams(location.search).get("run") || "";
+  const query = "token=" + encodeURIComponent(token) + "&run=" + encodeURIComponent(run);
+  const element = (id) => document.getElementById(id);
+  let capture = "", lines = [], objects = [], all = false, ofObjects = false, call = -1, object = "", times = [], busy = false;
+
+  const say = (text, isError) => { element("note").textContent = text || ""; element("note").classList.toggle("error", !!isError); };
+  const make = (tag, className, text) => { const it = document.createElement(tag); if (className) it.className = className; if (text !== undefined) it.textContent = text; return it; };
+  const ask = async (name, more, method) => {
+    const response = await fetch(base + name + "?" + query + "&capture=" + encodeURIComponent(capture) + (more || ""), { method: method || "GET" });
+    if (!response.ok) throw new Error(await response.text());
+    const answer = await response.json();
+    if (answer.error) throw new Error(answer.error);
+    return answer;
+  };
+  const failed = (error) => say(String(error.message || error), true);
+
+  // A line leads to its call or its object, if it has one.
+  const row = (line, className) => {
+    const leads = line.call !== undefined || line.object;
+    const it = make(leads ? "button" : "div", "row" + (className ? " " + className : ""), line.text);
+    if (line.depth) it.style.paddingLeft = 10 + 14 * line.depth + "px";
+    if (line.place) it.append(make("span", "place", line.place));
+    if (line.call !== undefined) it.dataset.call = line.call;
+    if (line.object) it.dataset.object = line.object;
+    const time = line.pass !== undefined && times.find((each) => each.pass === line.pass);
+    if (time) it.prepend(make("span", "time", time.text));
+    if (line.pass !== undefined) it.dataset.pass = line.pass;
+    if (leads) it.onclick = () => {
+      if (line.call !== undefined && !(line.object && it.closest("#call"))) chooseCall(line.call);
+      if (line.object) chooseObject(line.object);
+    };
+    return it;
+  };
+  const mark = () => {
+    for (const it of document.querySelectorAll("#tree .row")) it.classList.toggle("on", ofObjects ? it.dataset.object === object : Number(it.dataset.call) === call);
+    for (const it of document.querySelectorAll("#call .row")) it.classList.toggle("on", !!it.dataset.object && it.dataset.object === object);
+  };
+  const rowsMost = 3000;
+  const showTree = () => {
+    const wanted = element("filter").value.trim().toLowerCase();
+    const shown = (ofObjects ? objects : lines).filter((line) => !wanted || (line.text + " " + (line.place || "")).toLowerCase().includes(wanted));
+    const rows = shown.slice(0, rowsMost).map((line) => row(line, ofObjects ? "" : !line.depth ? "head" : line.depth === 1 ? "pass" : line.object ? "quiet" : ""));
+    if (shown.length > rowsMost) rows.push(make("div", "hint", "and " + (shown.length - rowsMost) + " more lines"));
+    if (!shown.length) rows.push(make("div", "hint", wanted ? "Nothing matches." : capture ? "The app had the GPU do nothing." : "Nothing was captured yet. The app must run under LLDB, launched with gpuCapture."));
+    element("tree").replaceChildren(...rows);
+    mark();
+  };
+  const showSections = (into, sections) => {
+    const parts = [];
+    for (const section of sections) {
+      if (section.title) parts.push(make("h2", "", section.title));
+      const block = make("div", section.title === "source" ? "source" : "");
+      for (const line of section.lines || []) {
+        block.append(row(line));
+        if (!line.contents) continue;
+        const picture = make("img", "picture");
+        picture.alt = line.contents;
+        picture.onerror = () => picture.remove();
+        picture.src = base + "picture?" + query + "&capture=" + encodeURIComponent(capture) + "&address=" + object + "&contents=" + encodeURIComponent(line.contents);
+        block.append(picture);
+      }
+      parts.push(block);
+    }
+    element(into).replaceChildren(...parts);
+    element(into).scrollTop = 0;
+  };
+  // A lane for each command buffer, with its passes as they followed each other on the GPU:
+  // vertices, and all of a compute or copy pass, above; pixels below.
+  const showTimes = () => {
+    const lanes = [];
+    for (const time of times) (lanes[time.buffer] ||= []).push(time);
+    const length = Math.max(1, ...times.map((time) => Math.max(time.begin + time.length, (time.fragmentBegin || 0) + (time.fragment || 0))));
+    const scale = (value) => 100 * value / length + "%";
+    const parts = lanes.map((lane, index) => {
+      const it = make("div", "lane");
+      it.append(make("span", "", "command buffer " + (index + 1)));
+      for (const time of lane) {
+        const bit = (begin, long, top, className) => {
+          if (!long) return;
+          const part = make("button", "bit" + className);
+          part.style.left = scale(begin); part.style.width = scale(long); part.style.top = top;
+          const line = lines.find((each) => each.pass === time.pass);
+          part.title = (line ? line.text + ": " : "") + time.text;
+          part.dataset.pass = time.pass;
+          part.onclick = () => { const row = document.querySelector('#tree .row[data-pass="' + time.pass + '"]'); if (row) row.scrollIntoView({ block: "center" }); for (const each of document.querySelectorAll(".bit")) each.classList.toggle("on", each.dataset.pass === String(time.pass)); };
+          it.append(part);
+        };
+        bit(time.begin, time.length, "14px", "");
+        bit(time.fragmentBegin || 0, time.fragment || 0, "23px", " pixels");
+      }
+      return it;
+    });
+    if (parts.length) {
+      const keys = make("div", "keys");
+      for (const [className, text] of [["", "vertices, compute, copies"], ["pixels", "pixels"]]) { const key = make("span", "", text); key.prepend(make("i", className)); keys.append(key); }
+      keys.append(make("span", "", (length / 1000).toFixed(0) + " µs wide"));
+      parts.unshift(keys);
+    }
+    element("timeline").replaceChildren(...parts);
+    element("timeline").hidden = !parts.length;
+  };
+  const ready = () => {
+    for (const each of ["before", "after"]) element(each).disabled = busy || call < 0;
+    element("times").disabled = busy;
+    element("times").hidden = !capture;
+  };
+  const working = async (text, work) => {
+    if (busy) return;
+    busy = true;
+    ready();
+    say(text);
+    try { await work(); say(""); } catch (error) { failed(error); }
+    busy = false;
+    ready();
+  };
+  const replay = (before) => working("Replaying on the device up to #" + call + "… The first time takes longest.", async () => {
+    const asked = call;
+    const answer = await ask("replay", "&index=" + asked + (before ? "&before=1" : ""), "POST");
+    const parts = [make("h2", "", (before ? "Before #" : "After #") + asked)];
+    for (const one of answer.replayed || []) {
+      parts.push(make("div", "row", one.text));
+      if (!one.picture) continue;
+      const picture = make("img", "picture");
+      picture.alt = one.text;
+      picture.src = "data:image/png;base64," + one.picture;
+      parts.push(picture);
+    }
+    element("replayed").replaceChildren(...parts);
+  });
+  const chooseCall = async (index) => {
+    call = index;
+    mark();
+    ready();
+    try { showSections("call", (await ask("call", "&index=" + index)).sections); say(""); mark(); } catch (error) { failed(error); }
+  };
+  const chooseObject = async (address) => {
+    object = address;
+    mark();
+    try { showSections("object", (await ask("object", "&address=" + address)).sections); say(""); } catch (error) { failed(error); }
+  };
+  let timed = "";
+  const open = async (name) => {
+    capture = name;
+    if (name !== timed) { times = []; timed = name; element("replayed").replaceChildren(); showTimes(); }
+    const answer = await ask("calls", all ? "&all=1" : "");
+    ready();
+    lines = answer.lines || [];
+    objects = answer.objects || [];
+    element("title").textContent = answer.head;
+    element("title").title = answer.head;
+    showTree();
+  };
+  const list = async (chosen) => {
+    const names = (await ask("list")).captures || [];
+    const captures = element("captures");
+    captures.replaceChildren(...names.map((name) => { const it = make("option", "", name); it.value = name; return it; }));
+    captures.hidden = !names.length;
+    if (!names.length) { showTree(); return; }
+    captures.value = chosen && names.includes(chosen) ? chosen : names[0];
+    await open(captures.value);
+  };
+  const take = async (text, more) => {
+    for (const each of ["frame", "second"]) element(each).disabled = true;
+    say(text);
+    try { const made = await ask("take", more, "POST"); await list(made.name); say(""); } catch (error) { failed(error); }
+    for (const each of ["frame", "second"]) element(each).disabled = false;
+  };
+  element("frame").onclick = () => take("Waiting for the app's next frame…", "&frames=1");
+  element("second").onclick = () => take("Capturing for a second…", "&seconds=1");
+  element("before").onclick = () => replay(true);
+  element("after").onclick = () => replay(false);
+  element("times").onclick = () => working("Replaying on the device to time the passes… The first time takes longest.", async () => {
+    times = (await ask("times", "", "POST")).times || [];
+    showTimes();
+    showTree();
+  });
+  element("captures").onchange = () => { call = -1; object = ""; open(element("captures").value).catch(failed); };
+  element("all").onclick = () => { all = element("all").classList.toggle("on"); if (capture) open(capture).catch(failed); };
+  element("objects").onclick = () => { ofObjects = element("objects").classList.toggle("on"); showTree(); };
+  element("filter").oninput = showTree;
+  element("back").onclick = () => { location.href = base.replace(/gpu\/$/, "") + "?" + query; };
+  list().catch(failed);
+})();
+</script>
+</body>
+</html>

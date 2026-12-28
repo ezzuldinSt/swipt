@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Swipt views</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f5f5f4; --panel: #ffffff; --fg: #262626; --muted: #7a7a78; --edge: #d9d9d5; --accent: #2f6fd6; --error: #b33a2e; --warn: #8a6100; --hover: #ecece9; --stage: #e4e4e0; --wire: rgba(60, 60, 60, .35);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #181818; --panel: #1f1f1f; --fg: #e6e6e6; --muted: #8a8a8a; --edge: #353535; --accent: #6ea8fe; --error: #f08a7e; --warn: #e0b354; --hover: #2c2c2c; --stage: #101010; --wire: rgba(200, 200, 200, .3); }
+  }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font: 12px system-ui, sans-serif; }
+  body { display: flex; flex-direction: column; overflow: hidden; }
+  [hidden] { display: none !important; }
+  header { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 10px; border-bottom: 1px solid var(--edge); }
+  header .gap { flex: 1; }
+  button, input[type=text] { height: 26px; box-sizing: border-box; padding: 0 9px; font: inherit; color: var(--fg); background: var(--panel); border: 1px solid var(--edge); border-radius: 8px; }
+  button { cursor: pointer; }
+  button:hover:not(:disabled) { background: var(--hover); }
+  button:disabled { color: var(--muted); cursor: default; }
+  button:focus-visible, input:focus-visible, .row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  label { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); }
+  input[type=range] { width: 110px; accent-color: var(--accent); }
+  a { color: var(--accent); }
+  main { flex: 1; min-height: 0; display: flex; }
+  #tree { flex: 0 1 30%; min-width: 200px; display: flex; flex-direction: column; border-right: 1px solid var(--edge); }
+  #find { margin: 6px 8px; flex: none; }
+  #rows { flex: 1; overflow: auto; padding-bottom: 12px; font: 11.5px ui-monospace, "Cascadia Mono", Consolas, Menlo, monospace; }
+  .row { padding: 2px 8px; white-space: nowrap; cursor: pointer; }
+  .row:hover { background: var(--hover); }
+  .row.chosen { background: color-mix(in srgb, var(--accent) 24%, transparent); }
+  .row.unseen { color: var(--muted); }
+  .row .shows { color: var(--accent); }
+  .row .warn { color: var(--warn); }
+  .row .controller { color: var(--muted); }
+  #stage { flex: 1; min-width: 0; position: relative; overflow: hidden; background: var(--stage); cursor: grab; touch-action: none; }
+  #stage.turning { cursor: grabbing; }
+  #scene { position: absolute; left: 50%; top: 50%; transform-style: preserve-3d; }
+  .plane { position: absolute; box-sizing: border-box; background-size: 100% 100%; background-repeat: no-repeat; backface-visibility: visible; }
+  /* A click finds what is seen: many views that draw nothing cover the whole screen. */
+  .plane.empty { pointer-events: none; }
+  .wires .plane { border: 0.5px solid var(--wire); }
+  .plane.chosen { outline: 2px solid var(--accent); background-color: color-mix(in srgb, var(--accent) 22%, transparent); }
+  .plane.warn { outline: 1.5px solid var(--warn); }
+  #details { flex: 0 1 28%; min-width: 220px; overflow: auto; border-left: 1px solid var(--edge); padding: 10px; box-sizing: border-box; }
+  #details h2 { margin: 0 0 2px; font-size: 13px; overflow-wrap: anywhere; }
+  #details h3 { margin: 14px 0 4px; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+  #details .address { color: var(--muted); font: 11.5px ui-monospace, "Cascadia Mono", Consolas, Menlo, monospace; }
+  #details img { max-width: 100%; max-height: 180px; margin-top: 8px; border: 1px solid var(--edge); border-radius: 6px; background: repeating-conic-gradient(#8883 0% 25%, transparent 0% 50%) 0 0 / 12px 12px; }
+  #details table { border-collapse: collapse; width: 100%; table-layout: fixed; }
+  #details td { padding: 2px 6px 2px 0; vertical-align: top; overflow-wrap: anywhere; border-bottom: 1px solid color-mix(in srgb, var(--edge) 60%, transparent); }
+  #details td:first-child { width: 44%; color: var(--muted); }
+  #details pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 11.5px ui-monospace, "Cascadia Mono", Consolas, Menlo, monospace; }
+  #empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; text-align: center; padding: 24px; color: var(--muted); pointer-events: none; }
+  #empty.error { color: var(--error); }
+  @media (max-width: 860px) { main { flex-direction: column; } #tree, #details { flex: 1 1 26%; min-width: 0; border: none; border-top: 1px solid var(--edge); } #stage { flex: 2 1 48%; order: -1; } }
+</style>
+</head>
+<body>
+<header>
+  <button id="take" title="Have the app describe its interface as it is now">Take the views</button>
+  <a id="back" href="#">Console</a>
+  <span class="gap"></span>
+  <label title="How far apart the views are">Spacing <input type="range" id="spacing" min="0" max="90" value="34"></label>
+  <label title="Leave out the views in front">Depth <input type="range" id="depth" min="1" max="100" value="100"></label>
+  <label><input type="checkbox" id="content" checked>Content</label>
+  <label><input type="checkbox" id="wires" checked>Outlines</label>
+  <label><input type="checkbox" id="unseen">Hidden views</label>
+  <button id="front" title="Look at it from the front">Front</button>
+  <button id="alone" title="Show only the chosen view and what is within it" disabled>Isolate</button>
+</header>
+<main>
+  <section id="tree"><input type="text" id="find" placeholder="Find a class, a text or an address" spellcheck="false"><div id="rows" role="tree"></div></section>
+  <section id="stage"><div id="scene" class="wires"></div><div id="empty">Take the views of the app that runs. It is stopped for some seconds meanwhile.</div></section>
+  <section id="details"><p>Choose a view to see its properties, constraints and picture.</p></section>
+</main>
+<script>
+(() => {
+  const token = {{.Token}}, base = {{.Base}};
+  const run = new URLSearchParams(location.search).get("run") || "";
+  const query = (more) => "?" + new URLSearchParams({ token, run, ...more });
+  const element = (id) => document.getElementById(id);
+  const scene = element("scene"), stage = element("stage"), rows = element("rows"), details = element("details"), empty = element("empty");
+  element("back").href = base + "?" + new URLSearchParams({ token });
+  let objects = [], planes = new Map(), lines = new Map(), chosen = null, isolated = null, taken = 0;
+  let turnX = -18, turnY = 32, zoom = 1, panX = 0, panY = 0, deepest = 1;
+
+  const make = (tag, className, text) => {
+    const it = document.createElement(tag);
+    if (className) it.className = className;
+    if (text !== undefined) it.textContent = text;
+    return it;
+  };
+
+  const place = () => {
+    scene.style.transform = `translate(${panX}px, ${panY}px) scale(${zoom}) perspective(4200px) rotateX(${turnX}deg) rotateY(${turnY}deg)`;
+  };
+
+  // Each view lies in front of the ones it covers, no farther than it has to.
+  const layout = () => {
+    const spacing = Number(element("spacing").value), shownUnseen = element("unseen").checked, content = element("content").checked;
+    const root = isolated ? isolated.absolute : objects[0] ? objects[0].absolute : { x: 0, y: 0, width: 0, height: 0 };
+    const placed = [];
+    deepest = 1;
+    for (const it of objects) {
+      const within = !isolated || it === isolated || it.path.includes(isolated.address);
+      it.shown = within && it.absolute.width > 0 && it.absolute.height > 0 && (shownUnseen || !it.unseen);
+      if (!it.shown) continue;
+      const a = it.absolute;
+      // One that draws nothing lies on what it covers and takes no room.
+      const own = it.picture ? 1 : 0;
+      let level = 0;
+      for (const [b, other] of placed) {
+        if (other + own > level && a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height) level = other + own;
+      }
+      it.level = level;
+      placed.push([a, level]);
+      deepest = Math.max(deepest, level + 1);
+    }
+    const most = Math.ceil(deepest * Number(element("depth").value) / 100);
+    const middle = (deepest - 1) / 2;
+    for (const it of objects) {
+      const plane = planes.get(it.address);
+      plane.hidden = !it.shown || it.level >= most;
+      if (plane.hidden) continue;
+      const a = it.absolute;
+      plane.style.transform = `translate3d(${a.x - root.x - root.width / 2}px, ${a.y - root.y - root.height / 2}px, ${(it.level - middle) * spacing}px)`;
+      plane.style.width = a.width + "px";
+      plane.style.height = a.height + "px";
+      plane.style.opacity = shownUnseen ? 1 : it.shownAlpha;
+      plane.style.backgroundImage = content && it.picture ? `url("${base}picture${query({ object: it.address, taken })}")` : "none";
+    }
+    place();
+  };
+
+  const fit = () => {
+    const root = isolated ? isolated.absolute : objects[0] && objects[0].absolute;
+    if (!root || !root.height) return;
+    const far = (deepest - 1) * Number(element("spacing").value), x = turnX * Math.PI / 180, y = turnY * Math.PI / 180;
+    const width = root.width * Math.abs(Math.cos(y)) + far * Math.abs(Math.sin(y));
+    const height = root.height * Math.abs(Math.cos(x)) + (far * Math.abs(Math.cos(y)) + root.width * Math.abs(Math.sin(y))) * Math.abs(Math.sin(x));
+    zoom = Math.min(stage.clientWidth / (width * 1.12), stage.clientHeight / (height * 1.08));
+    panX = panY = 0;
+    place();
+  };
+
+  const choose = async (it, scroll) => {
+    if (chosen) { planes.get(chosen.address)?.classList.remove("chosen"); lines.get(chosen.address)?.classList.remove("chosen"); }
+    chosen = it;
+    element("alone").disabled = !it && !isolated;
+    if (!it) return;
+    planes.get(it.address).classList.add("chosen");
+    const line = lines.get(it.address);
+    line.classList.add("chosen");
+    if (scroll) line.scrollIntoView({ block: "center" });
+    const response = await fetch(base + "object" + query({ object: it.address }));
+    const answer = await response.json();
+    if (chosen !== it) return;
+    details.replaceChildren(make("h2", "", it.class), make("div", "address", it.address));
+    if (answer.error) { details.append(make("p", "", answer.error)); return; }
+    if (it.controller) details.append(make("div", "", "The view of " + it.controller));
+    if (it.picture) { const picture = make("img"); picture.alt = "What the view draws itself"; picture.src = base + "picture" + query({ object: it.address, taken }); details.append(picture); }
+    if (it.ambiguous) details.append(make("h3", "", "Ambiguous layout"), make("div", "", "The constraints do not settle where this view is."));
+    if (answer.constraints?.length) details.append(make("h3", "", "Constraints"), make("pre", "", answer.constraints.join("\n")));
+    const table = make("table");
+    for (const property of answer.properties || []) { const row = table.insertRow(); row.insertCell().textContent = property.name; row.insertCell().textContent = property.value; }
+    details.append(make("h3", "", "Properties"), table);
+  };
+
+  const show = (windows) => {
+    objects = [];
+    planes = new Map(); lines = new Map(); chosen = isolated = null;
+    const walk = (it, path, unseen, alpha) => {
+      it.path = path;
+      it.unseen = unseen || Boolean(it.hidden) || it.alpha === 0;
+      it.shownAlpha = alpha * it.alpha;
+      objects.push(it);
+      for (const child of it.children || []) walk(child, [...path, it.address], it.unseen, it.shownAlpha);
+    };
+    // The windows behind lie at the same place: the one in front is shown first.
+    windows.forEach((window, index) => walk(window, [], index > 0, 1));
+    const planesHere = [], linesHere = [];
+    for (const it of objects) {
+      const plane = make("div", "plane" + (it.ambiguous ? " warn" : "") + (it.picture ? "" : " empty"));
+      plane.dataset.address = it.address;
+      planes.set(it.address, plane);
+      planesHere.push(plane);
+      const line = make("div", "row" + (it.unseen ? " unseen" : ""));
+      line.dataset.address = it.address;
+      line.tabIndex = 0;
+      line.setAttribute("role", "treeitem");
+      line.style.paddingLeft = 8 + it.path.length * 7 + "px";
+      line.append(it.class);
+      if (it.text) line.append(" ", make("span", "shows", "“" + (it.text.length > 40 ? it.text.slice(0, 40) + "…" : it.text) + "”"));
+      if (it.controller) line.append(" ", make("span", "controller", it.controller));
+      if (it.ambiguous) line.append(" ", make("span", "warn", "ambiguous"));
+      line.title = `${it.class} ${it.address}`;
+      lines.set(it.address, line);
+      linesHere.push(line);
+    }
+    scene.replaceChildren(...planesHere);
+    rows.replaceChildren(...linesHere);
+    empty.hidden = objects.length > 0;
+    layout();
+    fit();
+  };
+
+  const byAddress = (address) => objects.find((it) => it.address === address);
+
+  const take = async (anew) => {
+    element("take").disabled = true;
+    empty.className = "";
+    if (!objects.length) { empty.hidden = false; empty.textContent = anew ? "The app describes its interface…" : empty.textContent; }
+    try {
+      const response = await fetch(base + "views" + query(anew ? { anew: 1 } : {}), { method: anew ? "POST" : "GET" });
+      const answer = await response.json();
+      if (answer.error) { if (anew) { empty.hidden = false; empty.className = "error"; empty.textContent = answer.error; } return; }
+      taken = answer.taken;
+      show(answer.windows);
+    } catch (error) {
+      empty.hidden = false; empty.className = "error"; empty.textContent = String(error);
+    } finally {
+      element("take").disabled = false;
+    }
+  };
+
+  element("take").onclick = () => take(true);
+  for (const id of ["spacing", "depth"]) element(id).oninput = layout;
+  for (const id of ["content", "unseen"]) element(id).onchange = layout;
+  element("wires").onchange = () => scene.classList.toggle("wires", element("wires").checked);
+  element("front").onclick = () => { turnX = turnY = 0; fit(); };
+  element("alone").onclick = () => {
+    isolated = isolated ? null : chosen;
+    element("alone").textContent = isolated ? "Show all" : "Isolate";
+    element("alone").disabled = !isolated && !chosen;
+    layout(); fit();
+  };
+  element("find").oninput = () => {
+    const wanted = element("find").value.trim().toLowerCase();
+    for (const it of objects) lines.get(it.address).hidden = wanted !== "" && !`${it.class} ${it.text || ""} ${it.controller || ""} ${it.address}`.toLowerCase().includes(wanted);
+  };
+  rows.onclick = (event) => { const line = event.target.closest(".row"); if (line) choose(byAddress(line.dataset.address)); };
+  rows.onkeydown = (event) => {
+    const line = event.target.closest(".row");
+    if (!line) return;
+    if (event.key === "Enter" || event.key === " ") { event.preventDefault(); choose(byAddress(line.dataset.address)); return; }
+    let next = event.key === "ArrowDown" ? line.nextElementSibling : event.key === "ArrowUp" ? line.previousElementSibling : null;
+    while (next && next.hidden) next = event.key === "ArrowDown" ? next.nextElementSibling : next.previousElementSibling;
+    if (next) { event.preventDefault(); next.focus(); choose(byAddress(next.dataset.address)); }
+  };
+
+  let held = null;
+  stage.onpointerdown = (event) => { held = { x: event.clientX, y: event.clientY, moved: false, pan: event.button === 1 || event.shiftKey, target: event.target }; stage.setPointerCapture(event.pointerId); };
+  stage.onpointermove = (event) => {
+    if (!held) return;
+    const dx = event.clientX - held.x, dy = event.clientY - held.y;
+    if (!held.moved && Math.hypot(dx, dy) < 4) return;
+    held.moved = true;
+    stage.classList.add("turning");
+    if (held.pan) { panX += dx; panY += dy; } else { turnY += dx * 0.35; turnX = Math.max(-90, Math.min(90, turnX - dy * 0.35)); }
+    held.x = event.clientX; held.y = event.clientY;
+    place();
+  };
+  stage.onpointerup = stage.onpointercancel = (event) => {
+    if (held && !held.moved && event.type === "pointerup") { const plane = held.target.closest?.(".plane"); if (plane) choose(byAddress(plane.dataset.address), true); }
+    held = null;
+    stage.classList.remove("turning");
+  };
+  stage.addEventListener("wheel", (event) => { event.preventDefault(); zoom = Math.max(0.1, Math.min(12, zoom * Math.exp(-event.deltaY * 0.0012))); place(); }, { passive: false });
+  addEventListener("resize", () => { if (objects.length) fit(); });
+  take(false);
+})();
+</script>
+</body>
+</html>

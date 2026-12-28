@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Swipt memory</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f5f5f4; --panel: #ffffff; --fg: #262626; --muted: #7a7a78; --edge: #d9d9d5; --accent: #2f6fd6;
+    --error: #b33a2e; --field: #ffffff; --hover: #ecece9; --root: #1d6b4f;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #181818; --panel: #1f1f1f; --fg: #e6e6e6; --muted: #8a8a8a; --edge: #353535; --accent: #6ea8fe; --error: #f08a7e; --field: #262626; --hover: #2c2c2c; --root: #6fcfa8; }
+  }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font: 12px system-ui, sans-serif; }
+  body { display: flex; flex-direction: column; overflow: hidden; }
+  [hidden] { display: none !important; }
+  header { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 10px; border-bottom: 1px solid var(--edge); }
+  button { height: 26px; padding: 0 9px; font: inherit; color: var(--fg); background: var(--panel); border: 1px solid var(--edge); border-radius: 8px; cursor: pointer; }
+  button:hover:not(:disabled) { background: var(--hover); }
+  button:disabled { color: var(--muted); cursor: default; }
+  button.on { color: var(--accent); }
+  button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  input[type=text] { height: 26px; box-sizing: border-box; padding: 0 8px; font: inherit; color: var(--fg); background: var(--field); border: 1px solid var(--edge); border-radius: 8px; min-width: 0; }
+  #title { color: var(--muted); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  main { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(230px, 1fr) minmax(260px, 1.3fr) minmax(230px, 1fr); }
+  section { min-width: 0; min-height: 0; display: flex; flex-direction: column; border-left: 1px solid var(--edge); }
+  section:first-child { border-left: none; }
+  .bar { flex: none; display: flex; gap: 6px; padding: 6px 10px; border-bottom: 1px solid var(--edge); }
+  .bar input { flex: 1; }
+  .list { flex: 1; min-height: 0; overflow: auto; }
+  h2 { margin: 0; padding: 8px 10px 4px; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+  .class { padding: 8px 10px 0; font-weight: 600; overflow-wrap: anywhere; }
+  .row { display: flex; gap: 8px; width: 100%; height: auto; padding: 3px 10px; border: none; border-radius: 0; background: none; text-align: left; align-items: baseline; }
+  .row.on { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--fg); }
+  .row .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row .place { flex: none; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+  .row .number { flex: none; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .row.maybe .name { font-style: italic; color: var(--muted); }
+  .own { color: var(--accent); }
+  #empty, .hint { color: var(--muted); padding: 24px 10px; }
+  .hint { padding: 4px 10px 10px; }
+  /* What keeps the object alive, from the root down: a box each, with the variable between. */
+  #chain { padding: 10px; }
+  .box { display: block; width: 100%; height: auto; box-sizing: border-box; padding: 6px 10px; text-align: left; border-radius: 8px; }
+  .box .name { display: block; overflow-wrap: anywhere; }
+  .box .more { display: block; color: var(--muted); font: 11px ui-monospace, "Cascadia Mono", Consolas, Menlo, monospace; }
+  .box.root { border-style: dashed; color: var(--root); cursor: default; }
+  .box.chosen { border: 2px solid var(--accent); }
+  .link { position: relative; padding: 5px 10px 5px 26px; color: var(--muted); font: 11px ui-monospace, "Cascadia Mono", Consolas, Menlo, monospace; overflow-wrap: anywhere; }
+  .link::before { content: ""; position: absolute; left: 14px; top: 0; bottom: 5px; width: 2px; background: var(--edge); }
+  .link::after { content: ""; position: absolute; left: 11px; bottom: 1px; border: 4px solid transparent; border-top-color: var(--muted); border-bottom: none; }
+  #note { flex: none; padding: 4px 10px; min-height: 16px; border-top: 1px solid var(--edge); color: var(--muted); }
+  #note.error { color: var(--error); }
+  @media (max-width: 760px) { main { grid-template-columns: 1fr; grid-auto-rows: minmax(220px, 1fr); overflow: auto; } section { border-left: none; border-top: 1px solid var(--edge); } }
+</style>
+</head>
+<body>
+<header>
+  <button id="back" title="Back to the console">Console</button>
+  <button id="take" title="Read the app's memory; it stands still for some seconds">Read memory</button>
+  <button id="leaks" title="Find what nothing refers to any more">Find leaks</button>
+  <button id="save" title="Save the graph as a file for Xcode" disabled>Save</button>
+  <span id="title"></span>
+</header>
+<main>
+  <section>
+    <div class="bar">
+      <input type="text" id="filter" placeholder="Class" spellcheck="false">
+      <button id="own" title="Only the app's own classes">App's own</button>
+    </div>
+    <div class="list" id="classes"><div id="empty">Read the app's memory to see what is in it. No debugger is needed.</div></div>
+  </section>
+  <section>
+    <h2 id="chainTitle">Kept alive by</h2>
+    <div class="list"><div id="chain"><div class="hint">Choose an object.</div></div></div>
+  </section>
+  <section>
+    <div class="list" id="details"></div>
+  </section>
+</main>
+<div id="note"></div>
+<script>
+(() => {
+  const token = {{.Token}}, base = {{.Base}};
+  const run = new URLSearchParams(location.search).get("run") || "";
+  const query = "token=" + encodeURIComponent(token) + "&run=" + encodeURIComponent(run);
+  const element = (id) => document.getElementById(id);
+  let classes = [], leaks = null, opened = "", chosen = "", own = false, ofLeaks = false;
+
+  const say = (text, isError) => { element("note").textContent = text || ""; element("note").classList.toggle("error", !!isError); };
+  const bytes = (n) => { let unit = "B"; for (const next of ["kB", "MB", "GB"]) { if (n < 1000) break; n /= 1000; unit = next; } return (unit === "B" ? n : n.toFixed(1)) + " " + unit; };
+  const make = (tag, className, text) => { const it = document.createElement(tag); if (className) it.className = className; if (text !== undefined) it.textContent = text; return it; };
+  const ask = async (name, more, method) => {
+    const response = await fetch(base + name + "?" + query + (more || ""), { method: method || "GET" });
+    if (!response.ok) throw new Error(await response.text());
+    const answer = await response.json();
+    if (answer.error) throw new Error(answer.error);
+    return answer;
+  };
+  const row = (name, number, onclick, more) => {
+    const it = make("button", "row" + (more && more.className ? " " + more.className : ""));
+    if (more && more.place) it.append(make("span", "place", more.place));
+    const label = make("span", "name" + (more && more.own ? " own" : ""), name);
+    label.title = name;
+    it.append(label, make("span", "number", number));
+    it.onclick = onclick;
+    return it;
+  };
+
+  // The classes, each with its objects under it once it is opened.
+  const rowsMost = 400;
+  const showClasses = async () => {
+    const list = element("classes"), rows = [];
+    if (leaks) {
+      if (!leaks.length) rows.push(make("div", "hint", "No leaks."));
+      for (const leak of leaks) rows.push(row((leak.cycle ? "Cycle: " : "") + leak.name, leak.count + " blocks, " + bytes(leak.bytes), () => choose(leak.address), { className: leak.address === chosen ? "on" : "" }));
+      list.replaceChildren(...rows);
+      return;
+    }
+    const wanted = element("filter").value.trim().toLowerCase();
+    const matching = classes.filter((each) => (!own || each.own) && (!wanted || each.name.toLowerCase().includes(wanted)));
+    for (const each of matching.slice(0, rowsMost)) {
+      rows.push(row(each.name, each.count + " · " + bytes(each.bytes), () => { opened = opened === each.name ? "" : each.name; showClasses(); }, { own: each.own, className: each.name === opened ? "on" : "" }));
+      if (each.name !== opened) continue;
+      try {
+        const answer = await ask("instances", "&class=" + encodeURIComponent(each.name));
+        for (const it of answer.instances) rows.push(row(it.address, bytes(it.size), () => choose(it.address), { place: "  ", className: it.address === chosen ? "on" : "" }));
+        if (answer.count > answer.instances.length) rows.push(make("div", "hint", "and " + (answer.count - answer.instances.length) + " more"));
+        if (answer.count === 1 && answer.instances[0].address !== chosen) choose(answer.instances[0].address);
+      } catch (error) { say(String(error.message || error), true); }
+    }
+    if (matching.length > rowsMost) rows.push(make("div", "hint", "and " + (matching.length - rowsMost) + " more classes"));
+    if (!matching.length) rows.push(make("div", "hint", "No class matches."));
+    list.replaceChildren(...rows);
+  };
+
+  const box = (link, className) => {
+    const it = make("button", "box" + (className ? " " + className : ""));
+    it.append(make("span", "name", link.name));
+    if (link.address) it.append(make("span", "more", link.address + (link.size ? "  " + bytes(link.size) : "")));
+    if (link.address && className !== "chosen") it.onclick = () => choose(link.address);
+    return it;
+  };
+  const choose = async (address) => {
+    say("");
+    let object;
+    try { object = (await ask("object", "&address=" + address)).object; } catch (error) {
+      say(ofLeaks && !classes.length ? "Read the memory too to see what is around a leak." : String(error.message || error), true);
+      return;
+    }
+    chosen = object.address;
+    const chain = [];
+    if (!object.path.length) chain.push(make("div", "hint", "Nothing alive leads to it: it is a leak, or was let go of as the memory was read."));
+    for (const link of object.path) {
+      chain.push(box(link, link.address ? "" : "root"));
+      chain.push(make("div", "link", (link.address ? link.place : "refers to") + (link.strong ? "" : " (it may be)")));
+    }
+    chain.push(box(object, "chosen"));
+    element("chain").replaceChildren(...chain);
+    const details = [make("div", "class", object.name)];
+    details.push(make("div", "hint", bytes(object.size) + (object.library ? ", from " + object.library : "") + (object.kinds ? "; a " + object.kinds.join(", ") : "")));
+    const part = (title, count, links) => {
+      details.push(make("h2", "", title + " " + count));
+      for (const link of links) details.push(row(link.name, link.address || "", () => { if (link.address) choose(link.address); }, { place: link.place, className: link.strong ? "" : "maybe" }));
+      if (count > links.length) details.push(make("div", "hint", "and " + (count - links.length) + " more"));
+    };
+    part("Refers to", object.outCount, object.out);
+    part("Referred to by", object.intoCount, object.into);
+    details.push(make("div", "hint", "In italics: values that are an object's address, in memory whose layout is not known."));
+    element("details").replaceChildren(...details);
+    element("details").scrollTop = 0;
+    for (const each of element("classes").querySelectorAll(".row")) each.classList.toggle("on", each.textContent.includes(chosen) || each.querySelector(".name").textContent === opened);
+    element("chain").lastElementChild.scrollIntoView({ block: "nearest" });
+  };
+
+  const show = (answer) => {
+    if (answer.classes) { classes = answer.classes; element("title").textContent = answer.title + (answer.taken ? ", read at " + new Date(answer.taken).toLocaleTimeString() : ""); }
+    element("save").disabled = false;
+    showClasses();
+  };
+  const busy = async (button, text, work) => {
+    for (const each of ["take", "leaks"]) element(each).disabled = true;
+    say(text);
+    try { await work(); say(""); } catch (error) { say(String(error.message || error), true); }
+    for (const each of ["take", "leaks"]) element(each).disabled = false;
+  };
+  element("take").onclick = () => busy("take", "Reading the app's memory…", async () => { leaks = null; ofLeaks = false; element("leaks").classList.remove("on"); show(await ask("take", "", "POST")); });
+  element("leaks").onclick = () => busy("leaks", "Looking for leaks…", async () => {
+    const answer = await ask("leaks", "", "POST");
+    leaks = answer.leaks || [];
+    ofLeaks = true;
+    element("leaks").classList.add("on");
+    // A leak is looked at in the whole graph.
+    if (leaks.length) show(await ask("take", "", "POST")); else showClasses();
+  });
+  element("save").onclick = () => { location.href = base + "file?" + query + (ofLeaks ? "&leaks=1" : ""); };
+  element("own").onclick = () => { own = element("own").classList.toggle("on"); leaks = null; showClasses(); };
+  element("filter").oninput = () => { if (leaks) { leaks = null; ofLeaks = false; element("leaks").classList.remove("on"); } showClasses(); };
+  element("back").onclick = () => { location.href = base.replace(/memory\/$/, "") + "?" + query; };
+  ask("heap").then(show, () => {});
+})();
+</script>
+</body>
+</html>

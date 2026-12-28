@@ -15,6 +15,9 @@ import (
 	"github.com/swipt-automation/swipt/internal/coredevice/crashreports"
 	"github.com/swipt-automation/swipt/internal/debugger"
 	"github.com/swipt-automation/swipt/internal/devtools"
+	"github.com/swipt-automation/swipt/internal/gputrace"
+	"github.com/swipt-automation/swipt/internal/lldb"
+	"github.com/swipt-automation/swipt/internal/memgraph"
 
 	"github.com/nekohasekai/go-sdk/mcp"
 )
@@ -40,6 +43,7 @@ type appRunInput struct {
 	Breakpoints []string          `json:"breakpoints,omitempty" jsonschema:"Breakpoints to set before the app's code runs, as debug_breakpoint takes them"`
 	LogLevel    string            `json:"logLevel,omitempty" jsonschema:"The least severe level of the unified log to keep: debug, info, default (the default), error, fault, or none"`
 	SystemLog   bool              `json:"systemLog,omitempty" jsonschema:"Keep the log entries of Apple's own subsystems below the error level too"`
+	Diagnostics *bool             `json:"diagnostics,omitempty" jsonschema:"With debug: check that the app uses its interface only on the main thread, and print where it does not, as in Xcode (default true)"`
 	WaitMs      float64           `json:"waitMs,omitempty" jsonschema:"How long to gather the first events before answering, in milliseconds (default 2500)"`
 }
 
@@ -104,13 +108,27 @@ type debugMemoryInput struct {
 	Length  int    `json:"length,omitempty" jsonschema:"How many bytes (default 64, at most 4096)"`
 }
 
+type viewHierarchyInput struct {
+	Run    string `json:"run,omitempty" jsonschema:"The run of the app; the newest run when left out"`
+	Object string `json:"object,omitempty" jsonschema:"The address of a view or layer of the tree (0x…): answer its properties, its constraints, a picture of what it draws itself, and what is within it, as they were when the tree was taken last"`
+	Layers bool   `json:"layers,omitempty" jsonschema:"List the layers that are no view's own too: SwiftUI draws texts, pictures and shapes in such layers"`
+	Limit  int    `json:"limit,omitempty" jsonschema:"The most lines of the tree (default 400)"`
+}
+
 type debugLLDBInput struct {
-	BundleID    string            `json:"bundleId,omitempty" jsonschema:"The app's bundle identifier"`
-	PID         int               `json:"pid,omitempty" jsonschema:"Or a running process's identifier"`
-	Launch      bool              `json:"launch,omitempty" jsonschema:"Launch the app stopped at its first instruction, with its output gathered in a run; without it the running process is attached to"`
-	Arguments   []string          `json:"arguments,omitempty" jsonschema:"Arguments for a launched process"`
-	Environment map[string]string `json:"environment,omitempty" jsonschema:"Environment variables for a launched process"`
-	Close       bool              `json:"close,omitempty" jsonschema:"Close the open bridges instead; their processes go on without a debugger"`
+	Run         string            `json:"run,omitempty" jsonschema:"The run whose LLDB gets the commands; the newest run when left out"`
+	Commands    []string          `json:"commands,omitempty" jsonschema:"LLDB commands, one after another, as typed at its prompt: b ContentView.swift:42, br set -f List.swift -l 10 -c 'items.count > 3', c, n, s, finish, bt, v, po self.items, expr items.removeAll(), watchpoint set variable self.count, up, image lookup -n name. One that lets the app run waits for its next stop"`
+	WaitMs      *float64          `json:"waitMs,omitempty" jsonschema:"How long the commands may wait for the app to stop, in milliseconds (default 15000)"`
+	BundleID    string            `json:"bundleId,omitempty" jsonschema:"Start LLDB on the app with this bundle identifier, for a new run; the commands given are then its first"`
+	PID         int               `json:"pid,omitempty" jsonschema:"Or on the running process with this identifier"`
+	Launch      bool              `json:"launch,omitempty" jsonschema:"Launch the app, stopped before any of its code runs, with its output gathered in the run; without it the running app is attached to"`
+	Arguments   []string          `json:"arguments,omitempty" jsonschema:"Arguments for a launched app"`
+	Environment map[string]string `json:"environment,omitempty" jsonschema:"Environment variables for a launched app"`
+	GPUCapture  bool              `json:"gpuCapture,omitempty" jsonschema:"Launch the app so that gpu_capture can capture its use of Metal, which makes that slower"`
+	Program     string            `json:"program,omitempty" jsonschema:"The app's build on this computer, for source lines and variables: its .app, .ipa, dSYM or build folder. A build registered with symbols or installed with install_app is found by itself"`
+	Sources     []string          `json:"sources,omitempty" jsonschema:"Folders on this computer with the app's sources, for a build made elsewhere, as on a Mac: the files are matched to the ones the build names"`
+	Port        bool              `json:"port,omitempty" jsonschema:"Only open a port of this computer to the device's debugserver, for an LLDB you run yourself"`
+	Close       bool              `json:"close,omitempty" jsonschema:"End the LLDB on the run and the open ports: an app LLDB launched ends, one it attached to goes on"`
 }
 
 type symbolsInput struct {
@@ -197,6 +215,44 @@ func (s *Server) addDeveloperTools(server *mcp.Server) {
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 	}, s.debugVariables)
 	mcp.AddTool(server, &mcp.Tool{
+		Name:        "view_hierarchy",
+		Title:       "Show the app's view hierarchy",
+		Description: "Show the interface of an app being developed as Xcode's view debugger does: a tree of its windows and views with their classes, addresses, places in the window, texts and view controllers, and which are hidden, transparent or laid out ambiguously. Then, with object, everything about one of them: its properties, such as font, colors, content mode and accessibility, its constraints with their priorities, and a picture of what it draws itself. The app must be signed for development; it is stopped for some seconds, and a debugger is attached for the moment when it has none",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}, s.viewHierarchy)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "app_gauges",
+		Title:       "Read what the app uses",
+		Description: "Read the gauges Xcode shows of a running app, for some seconds: processor, memory footprint, threads, energy and what it is made of, disk, network, and the device's graphics load, frames per second and heat. The app runs on unhindered; it needs no debugger. Do in the app what is to be measured meanwhile, and use each for the course second by second",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}, s.appGauges)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "memory_graph",
+		Title:       "Look into the app's memory",
+		Description: "Look into the memory of an app being developed as Xcode's memory graph debugger and leaks do. Without more: its heap by classes, with counts and sizes. leaks finds what nothing refers to any more, retain cycles among it. name keeps the classes whose name has it, and lists the objects of one named in full. object tells all about the object at an address: what keeps it alive, from a global variable or a stack down through each variable by its name, what it refers to and what refers to it. The app needs no debugger; it must be signed for development, and stands still for some seconds as its memory is read. name and object look at the memory read last unless again is set",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}, s.memoryGraph)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "gpu_capture",
+		Title:       "Capture what the app has the GPU do",
+		Description: "Capture frames of an app being developed as Xcode's Metal debugger does, and look into them: the command buffers, their passes with what they draw into, and each draw call, dispatch and copy with the line of the app's source that made it. Then, with call, everything about one: its pipeline with its shaders and their instruction counts, all buffers, textures and states it is given, and the functions that led to it. With object, a buffer's bytes and numbers, a texture as a picture, a shader's source, and what uses it. The app must run under LLDB, launched with debug_lldb and its gpuCapture set, and draw with Metal. What was captured stays on this computer, as a .gputrace that Xcode opens too: call and object look at the newest, or the one named",
+	}, s.gpuCapture)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "app_environment",
+		Title:       "Override an app's appearance and text size",
+		Description: "Change how the debugged app looks without touching the device's settings, as Xcode's Environment Overrides do: light or dark, the text size up to the accessibility sizes, bold text, contrast and the layout's direction. Without any of them, tell what they are now. Only the app is changed, until it ends or system puts a setting back. For an app under LLDB, on iOS 17 or later; what an app asks UIKit for itself, rather than its views' traits, keeps the device's setting",
+	}, s.appEnvironment)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "device_condition",
+		Title:       "Simulate heat or a slow network",
+		Description: "Have the device act as if it were hot or its network slow, as the conditions in Xcode's Devices window do, to see how an app copes. Without arguments, list the conditions with their identifiers and which is active. begin starts one, in place of the one before, and end puts the device back as it was, which also happens when Swipt or the connection ends. The whole device is affected, not only the app: end it when done. A slow network slows Swipt itself down when the device is connected over Wi-Fi",
+	}, s.deviceCondition)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "gpu_replay",
+		Title:       "Replay a capture of the GPU's work",
+		Description: "Replay a capture of gpu_capture on the device, as Xcode's Metal debugger does. With call, the frame is played up to that call, and what it draws into, copies to or computes is shown as it is right after it: the color, depth and stencil targets as pictures, even the ones the app never keeps, and buffers as numbers. Compare with before to see what one draw call does. With object too, that texture or buffer at that moment instead. With times, how long the GPU takes for each pass, for its vertices and its pixels, to find what a frame costs. It runs in an app under LLDB, which stands still meanwhile; without one, the captured app is started for it",
+	}, s.gpuReplay)
+	mcp.AddTool(server, &mcp.Tool{
 		Name:        "debug_registers",
 		Title:       "Read the stopped thread's registers",
 		Description: "Read the general registers of the stopped thread",
@@ -209,8 +265,8 @@ func (s *Server) addDeveloperTools(server *mcp.Server) {
 	}, s.debugDetach)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "debug_lldb",
-		Title:       "Open a port for LLDB",
-		Description: "Attach the device's debugserver to a process, or launch the app stopped, and open a loopback port of this computer to it, for LLDB or an editor's debugger to take over with the commands it answers. Use it for what the built-in debugger does not do, such as Swift expressions",
+		Title:       "Debug an app with LLDB",
+		Description: "Debug an app of the device with the LLDB of this computer's Swift toolchain, the debugger Xcode uses: start it on an app with bundleId, then give it commands. It does what the debug_ tools for a run's own debugger do not: Swift expressions and po, breakpoints with conditions and commands, watchpoints, and Swift values as they are written. The first start for a version of iOS takes a minute, to read the names of the system's libraries. An editor debugs through the same server, with a launch configuration of type swipt, or joins the run with its session field",
 	}, s.debugLLDB)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "symbols",
@@ -272,6 +328,7 @@ func (s *Server) appRun(ctx context.Context, req *mcp.CallToolRequest, input app
 		run, err := developer.Start(ctx, devtools.StartOptions{
 			Bundle: input.BundleID, Arguments: input.Arguments, Environment: input.Environment,
 			Debug: input.Debug, Breakpoints: input.Breakpoints, LogLevel: input.LogLevel, SystemLog: input.SystemLog,
+			WithoutDiagnostics: input.Diagnostics != nil && !*input.Diagnostics,
 		})
 		if run == nil {
 			return nil, nil, err
@@ -672,35 +729,530 @@ func (s *Server) debugDetach(ctx context.Context, _ *mcp.CallToolRequest, input 
 	return textResult(run.Status().Text()), nil, nil
 }
 
+// viewLines is how many lines of a view hierarchy are answered when no limit is given.
+const viewLines = 400
+
+func (s *Server) viewHierarchy(ctx context.Context, req *mcp.CallToolRequest, input viewHierarchyInput) (*mcp.CallToolResult, any, error) {
+	run, err := s.run(input.Run)
+	if err != nil {
+		return nil, nil, err
+	}
+	if input.Limit < 0 {
+		return nil, nil, E.New("limit must be positive")
+	}
+	limit := input.Limit
+	if limit == 0 {
+		limit = viewLines
+	}
+	if input.Object != "" {
+		taken, found := run.Views()
+		if !found {
+			return nil, nil, E.New("the tree of run ", run.ID, " was not taken yet: call without object first")
+		}
+		object, found := taken.Find(input.Object)
+		if !found {
+			return nil, nil, E.New("no view or layer was at ", input.Object, " when the tree was taken; call without object to take it anew")
+		}
+		result := textResult(taken.Describe(object, input.Layers, limit))
+		if picture := object.Picture(); picture != nil {
+			result.Content = append(result.Content, &mcp.ImageContent{Data: picture, MIMEType: "image/png"})
+		}
+		return result, nil, nil
+	}
+	return mcp.StartTaskFor(ctx, req, func(ctx context.Context, _ *mcp.ServerTask) (*mcp.CallToolResult, any, error) {
+		taken, err := run.TakeViews(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		return textResult(taken.Text(nil, input.Layers, limit)), nil, nil
+	})
+}
+
+type gpuCaptureInput struct {
+	Run     string  `json:"run,omitempty" jsonschema:"The run to capture; the newest when left out"`
+	Frames  int     `json:"frames,omitempty" jsonschema:"How many frames to capture, up to 60; 1 when left out"`
+	Seconds float64 `json:"seconds,omitempty" jsonschema:"Capture for a time instead, up to 10: for work that draws nothing, or all of the app's"`
+	Capture string  `json:"capture,omitempty" jsonschema:"Look at the saved capture of this name instead of capturing"`
+	List    bool    `json:"list,omitempty" jsonschema:"List the saved captures"`
+	Call    *int    `json:"call,omitempty" jsonschema:"Tell everything about the call with this number, as in #42"`
+	Object  string  `json:"object,omitempty" jsonschema:"Tell everything about the object at this address, or the one with this label"`
+	Objects bool    `json:"objects,omitempty" jsonschema:"List the buffers, textures, pipelines and so on, with their addresses"`
+	All     bool    `json:"all,omitempty" jsonschema:"List every call rather than those that have the GPU do something"`
+	Limit   int     `json:"limit,omitempty" jsonschema:"How many lines at most; 200 when left out"`
+}
+
+const (
+	// gpuLines is how many lines of a capture are answered when no limit is given.
+	gpuLines       = 200
+	gpuSecondsMost = 10
+	gpuFramesMost  = 60
+)
+
+func (s *Server) gpuCapture(ctx context.Context, req *mcp.CallToolRequest, input gpuCaptureInput) (*mcp.CallToolResult, any, error) {
+	developer, err := s.developer()
+	if err != nil {
+		return nil, nil, err
+	}
+	switch {
+	case input.Limit < 0:
+		return nil, nil, E.New("limit must be positive")
+	case input.Frames < 0 || input.Frames > gpuFramesMost:
+		return nil, nil, E.New("frames must be between 1 and ", gpuFramesMost)
+	case input.Seconds < 0 || input.Seconds > gpuSecondsMost:
+		return nil, nil, E.New("seconds must be up to ", gpuSecondsMost)
+	case input.Frames > 0 && input.Seconds > 0:
+		return nil, nil, E.New("give frames or seconds, not both")
+	}
+	limit := input.Limit
+	if limit == 0 {
+		limit = gpuLines
+	}
+	if input.List {
+		names, err := developer.CaptureNames()
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(names) == 0 {
+			return textResult("nothing was captured yet"), nil, nil
+		}
+		return textResult(strings.Join(names[:min(len(names), limit)], "\n")), nil, nil
+	}
+	if input.Capture == "" && input.Call == nil && input.Object == "" && !input.Objects {
+		run, err := s.run(input.Run)
+		if err != nil {
+			return nil, nil, err
+		}
+		return mcp.StartTaskFor(ctx, req, func(ctx context.Context, _ *mcp.ServerTask) (*mcp.CallToolResult, any, error) {
+			capture, err := run.CaptureGPU(ctx, devtools.GPUOptions{Frames: input.Frames, Time: time.Duration(input.Seconds * float64(time.Second))})
+			if err != nil {
+				return nil, nil, err
+			}
+			return textResult("saved as " + capture.Folder + "\n" + capture.Trace.Text(input.All, limit)), nil, nil
+		})
+	}
+	capture, err := developer.Capture(input.Capture)
+	if err != nil {
+		return nil, nil, err
+	}
+	trace := capture.Trace
+	switch {
+	case input.Call != nil:
+		if *input.Call < 0 || *input.Call >= len(trace.Calls) {
+			return nil, nil, E.New("the capture's calls are 0 to ", len(trace.Calls)-1)
+		}
+		return textResult(trace.CallText(trace.Calls[*input.Call])), nil, nil
+	case input.Object != "":
+		object, err := trace.Named(input.Object)
+		if err != nil {
+			return nil, nil, err
+		}
+		var text strings.Builder
+		text.WriteString(trace.ObjectText(object))
+		var pictures [][]byte
+		for _, contents := range object.Contents {
+			if contents.Width == 0 || contents.Level > 0 || len(pictures) == gpuPicturesMost {
+				continue
+			}
+			picture, err := trace.PNG(object, contents)
+			if err != nil {
+				text.WriteString("\n" + contents.Name + ": " + err.Error())
+				continue
+			}
+			pictures = append(pictures, picture)
+		}
+		result := textResult(text.String())
+		for _, picture := range pictures {
+			result.Content = append(result.Content, &mcp.ImageContent{Data: picture, MIMEType: "image/png"})
+		}
+		return result, nil, nil
+	case input.Objects:
+		return textResult(trace.ResourcesText("", limit)), nil, nil
+	}
+	return textResult(trace.Text(input.All, limit)), nil, nil
+}
+
+type appEnvironmentInput struct {
+	Run        string `json:"run,omitempty" jsonschema:"The run under LLDB; the newest when left out"`
+	Appearance string `json:"appearance,omitempty" jsonschema:"light, dark or system"`
+	TextSize   string `json:"textSize,omitempty" jsonschema:"xs, s, m, l, xl, xxl, xxxl, then the accessibility sizes ax1 to ax5, or system; l is what a device comes with"`
+	Bold       string `json:"boldText,omitempty" jsonschema:"on, off or system"`
+	Contrast   string `json:"contrast,omitempty" jsonschema:"high, normal or system"`
+	Direction  string `json:"direction,omitempty" jsonschema:"rightToLeft, leftToRight or system"`
+}
+
+func (s *Server) appEnvironment(ctx context.Context, _ *mcp.CallToolRequest, input appEnvironmentInput) (*mcp.CallToolResult, any, error) {
+	run, err := s.run(input.Run)
+	if err != nil {
+		return nil, nil, err
+	}
+	told, err := run.Override(ctx, devtools.Environment{Appearance: input.Appearance, TextSize: input.TextSize, Bold: input.Bold, Contrast: input.Contrast, Direction: input.Direction})
+	if err != nil {
+		return nil, nil, err
+	}
+	return textResult("now: " + told), nil, nil
+}
+
+type deviceConditionInput struct {
+	Begin string `json:"begin,omitempty" jsonschema:"The identifier of the condition to begin, as the list tells it"`
+	End   bool   `json:"end,omitempty" jsonschema:"End the condition that is active"`
+}
+
+func (s *Server) deviceCondition(ctx context.Context, _ *mcp.CallToolRequest, input deviceConditionInput) (*mcp.CallToolResult, any, error) {
+	developer, err := s.developer()
+	if err != nil {
+		return nil, nil, err
+	}
+	switch {
+	case input.Begin != "" && input.End:
+		return nil, nil, E.New("give begin or end, not both: a condition takes the place of the one before")
+	case input.End:
+		if err = developer.EndDeviceCondition(ctx); err != nil {
+			return nil, nil, err
+		}
+		return textResult("the device is as it was"), nil, nil
+	case input.Begin != "":
+		condition, profile, err := developer.SetDeviceCondition(ctx, input.Begin)
+		if err != nil {
+			return nil, nil, err
+		}
+		return textResult(condition.Name + " is " + profile.Name + " until device_condition is called with end"), nil, nil
+	}
+	conditions, err := developer.DeviceConditions(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	var text strings.Builder
+	for _, condition := range conditions {
+		text.WriteString(condition.Name + "\n")
+		for _, profile := range condition.Profiles {
+			text.WriteString("  " + profile.ID + ": " + profile.Name)
+			if profile.Description != "" {
+				text.WriteString(" (" + strings.Join(strings.Fields(profile.Description), " ") + ")")
+			}
+			if profile.Active {
+				text.WriteString(", active")
+			}
+			text.WriteString("\n")
+		}
+	}
+	return textResult(strings.TrimSpace(text.String())), nil, nil
+}
+
+type gpuReplayInput struct {
+	Run     string `json:"run,omitempty" jsonschema:"The run under LLDB to replay in; when left out, the newest there is, or the captured app is started"`
+	Capture string `json:"capture,omitempty" jsonschema:"The saved capture; the newest when left out"`
+	Call    *int   `json:"call,omitempty" jsonschema:"The number of the call to play to, as in #42"`
+	Before  bool   `json:"before,omitempty" jsonschema:"Show how things are right before the call instead of after it"`
+	Object  string `json:"object,omitempty" jsonschema:"Show this texture or buffer, by its address or label, instead of what the call changes"`
+	Times   bool   `json:"times,omitempty" jsonschema:"Measure how long the GPU takes for each pass"`
+}
+
+func (s *Server) gpuReplay(ctx context.Context, req *mcp.CallToolRequest, input gpuReplayInput) (*mcp.CallToolResult, any, error) {
+	developer, err := s.developer()
+	if err != nil {
+		return nil, nil, err
+	}
+	if input.Times == (input.Call != nil) {
+		return nil, nil, E.New("give either call, to see what is drawn by then, or times")
+	}
+	capture, err := developer.Capture(input.Capture)
+	if err != nil {
+		return nil, nil, err
+	}
+	var targets []gputrace.Target
+	calls := 0
+	if input.Call != nil {
+		if targets, calls, err = capture.ReplayAt(*input.Call, input.Before, input.Object); err != nil {
+			return nil, nil, err
+		}
+	}
+	return mcp.StartTaskFor(ctx, req, func(ctx context.Context, _ *mcp.ServerTask) (*mcp.CallToolResult, any, error) {
+		run, started, err := developer.Replayer(ctx, capture, input.Run, progressOf(ctx, req))
+		if err != nil {
+			return nil, nil, err
+		}
+		note := ""
+		if started {
+			note = "\n(" + run.Bundle + " was started for it as run " + run.ID + ", held before it shows anything; debug_lldb with close ends it)"
+		}
+		if input.Times {
+			times, err := run.ReplayTimes(ctx, capture)
+			if err != nil {
+				return nil, nil, err
+			}
+			return textResult(capture.Trace.TimesText(times) + note), nil, nil
+		}
+		replayed, err := run.ReplayTargets(ctx, capture, targets, calls)
+		if err != nil {
+			return nil, nil, err
+		}
+		when := "after"
+		if input.Before {
+			when = "before"
+		}
+		var text strings.Builder
+		text.WriteString("right " + when + " #" + strconv.Itoa(*input.Call) + " " + capture.Trace.Calls[*input.Call].Text())
+		result := textResult("")
+		for index := range replayed {
+			text.WriteString("\n" + replayed[index].Text())
+			if replayed[index].Width == 0 {
+				continue
+			}
+			picture, err := replayed[index].PNG()
+			if err != nil {
+				text.WriteString(": " + err.Error())
+				continue
+			}
+			result.Content = append(result.Content, &mcp.ImageContent{Data: picture, MIMEType: "image/png"})
+		}
+		result.Content[0] = &mcp.TextContent{Text: text.String() + note}
+		return result, nil, nil
+	})
+}
+
+// gpuPicturesMost is how many of a texture's pictures are answered: it may have many slices.
+const gpuPicturesMost = 2
+
+type appGaugesInput struct {
+	Run     string `json:"run,omitempty" jsonschema:"The run; the newest when left out"`
+	Seconds int    `json:"seconds,omitempty" jsonschema:"How long to measure, up to 120; 5 when left out"`
+	Each    bool   `json:"each,omitempty" jsonschema:"List every second's reading too"`
+	All     bool   `json:"all,omitempty" jsonschema:"Tell the readings there are already, up to half an hour back, instead of measuring anew"`
+}
+
+const (
+	gaugeSeconds     = 5
+	gaugeSecondsMost = 120
+)
+
+func (s *Server) appGauges(ctx context.Context, req *mcp.CallToolRequest, input appGaugesInput) (*mcp.CallToolResult, any, error) {
+	run, err := s.run(input.Run)
+	if err != nil {
+		return nil, nil, err
+	}
+	if input.Seconds < 0 || input.Seconds > gaugeSecondsMost {
+		return nil, nil, E.New("seconds must be from 1 to ", gaugeSecondsMost)
+	}
+	if input.All {
+		readings, err := run.Gauges(ctx, time.Time{}, gaugeSeconds*time.Second)
+		if err != nil {
+			return nil, nil, err
+		}
+		return textResult(devtools.GaugesText(readings, input.Each)), nil, nil
+	}
+	seconds := input.Seconds
+	if seconds == 0 {
+		seconds = gaugeSeconds
+	}
+	return mcp.StartTaskFor(ctx, req, func(ctx context.Context, _ *mcp.ServerTask) (*mcp.CallToolResult, any, error) {
+		began := time.Now()
+		var readings []devtools.Reading
+		for since := began; len(readings) < seconds; since = readings[len(readings)-1].At {
+			// The first reading takes the device some seconds.
+			more, err := run.Gauges(ctx, since, 3*gaugeSeconds*time.Second)
+			if err != nil {
+				return nil, nil, err
+			}
+			if len(more) == 0 {
+				return nil, nil, E.New("the device tells nothing of the process")
+			}
+			readings = append(readings, more...)
+		}
+		return textResult(devtools.GaugesText(readings, input.Each)), nil, nil
+	})
+}
+
+type memoryGraphInput struct {
+	Run    string `json:"run,omitempty" jsonschema:"The run; the newest when left out"`
+	Leaks  bool   `json:"leaks,omitempty" jsonschema:"Look for leaks instead"`
+	Name   string `json:"name,omitempty" jsonschema:"A part of the classes' names, or one in full for its objects"`
+	Own    bool   `json:"own,omitempty" jsonschema:"Only the app's own classes"`
+	Object string `json:"object,omitempty" jsonschema:"The address of an object, such as 0x15057fd60"`
+	Again  bool   `json:"again,omitempty" jsonschema:"Read the memory anew"`
+	Save   bool   `json:"save,omitempty" jsonschema:"Save the graph as a .memgraph file for Xcode too"`
+	Limit  int    `json:"limit,omitempty" jsonschema:"How many lines at most; 40 when left out"`
+}
+
+// memoryLines is how many lines of memory are answered when no limit is given.
+const memoryLines = 40
+
+func (s *Server) memoryGraph(ctx context.Context, req *mcp.CallToolRequest, input memoryGraphInput) (*mcp.CallToolResult, any, error) {
+	run, err := s.run(input.Run)
+	if err != nil {
+		return nil, nil, err
+	}
+	if input.Limit < 0 {
+		return nil, nil, E.New("limit must be positive")
+	}
+	limit := input.Limit
+	if limit == 0 {
+		limit = memoryLines
+	}
+	var address uint64
+	if input.Object != "" {
+		if address, err = strconv.ParseUint(strings.TrimPrefix(strings.ToLower(input.Object), "0x"), 16, 64); err != nil {
+			return nil, nil, E.New("object must be an address, such as 0x15057fd60")
+		}
+	}
+	return mcp.StartTaskFor(ctx, req, func(ctx context.Context, _ *mcp.ServerTask) (*mcp.CallToolResult, any, error) {
+		answer := func(text string) (*mcp.CallToolResult, any, error) {
+			if input.Save {
+				file, err := run.SaveMemory(input.Leaks)
+				if err != nil {
+					return nil, nil, err
+				}
+				text += "\n\nsaved as " + file
+			}
+			return textResult(text), nil, nil
+		}
+		if input.Leaks {
+			graph, err := run.TakeLeaks(ctx)
+			if err != nil {
+				return nil, nil, err
+			}
+			return answer(graph.LeaksText(limit))
+		}
+		graph, taken, found := run.Memory()
+		if fresh := input.Object == "" && input.Name == ""; !found || input.Again || fresh {
+			if graph, err = run.TakeMemory(ctx); err != nil {
+				return nil, nil, err
+			}
+			taken = time.Now()
+		}
+		age := fmt.Sprintf("(as of %s)\n", taken.Format("15:04:05"))
+		if input.Object != "" {
+			index, found := graph.Find(address)
+			if !found {
+				return nil, nil, E.New("nothing was at ", input.Object, " when the memory was read at ", taken.Format("15:04:05"), "; set again to read it anew")
+			}
+			return answer(age + graph.ObjectText(index, limit))
+		}
+		if input.Name != "" && len(graph.Instances(input.Name)) > 0 {
+			return answer(age + graph.InstancesText(input.Name, limit))
+		}
+		return answer(age + graph.HeapText(memgraph.Selection{Name: input.Name, Own: input.Own, Limit: limit}))
+	})
+}
+
+// lldbWait is how long LLDB's commands wait for the app to stop when no time is given.
+const lldbWait = 15 * time.Second
+
 func (s *Server) debugLLDB(ctx context.Context, req *mcp.CallToolRequest, input debugLLDBInput) (*mcp.CallToolResult, any, error) {
 	developer, err := s.developer()
 	if err != nil {
 		return nil, nil, err
 	}
-	if input.Close {
-		return textResult(strconv.Itoa(developer.CloseBridges()) + " bridges closed"), nil, nil
-	}
 	if input.PID < 0 {
 		return nil, nil, E.New("pid must be positive")
 	}
+	// Whoever reaches this tool is trusted with the device, not with this computer.
+	for _, command := range input.Commands {
+		if err = lldb.CheckCommand(command); err != nil {
+			return nil, nil, err
+		}
+	}
+	wait := lldbWait
+	if input.WaitMs != nil {
+		if wait, err = waitOf(*input.WaitMs, 0); err != nil {
+			return nil, nil, err
+		}
+	}
+	starts := input.BundleID != "" || input.PID != 0
+	switch {
+	case input.Close:
+		ended := 0
+		if run, err := developer.Run(input.Run); err == nil {
+			if session, err := run.LLDB(); err == nil {
+				session.Close()
+				ended++
+			}
+		}
+		return textResult(strconv.Itoa(ended) + " LLDB sessions ended, " + strconv.Itoa(developer.CloseBridges()) + " ports closed"), nil, nil
+	case input.Port:
+		return mcp.StartTaskFor(ctx, req, func(ctx context.Context, _ *mcp.ServerTask) (*mcp.CallToolResult, any, error) {
+			bridge, err := developer.OpenLLDB(ctx, devtools.BridgeOptions{Bundle: input.BundleID, PID: uint64(input.PID), Launch: input.Launch, Arguments: input.Arguments, Environment: input.Environment})
+			if err != nil {
+				return nil, nil, err
+			}
+			return textResult(bridgeText(bridge)), nil, nil
+		})
+	case !starts && len(input.Commands) == 0:
+		return nil, nil, E.New("give commands for the LLDB on a run, or a bundleId to start one on")
+	case input.GPUCapture && !input.Launch:
+		return nil, nil, E.New("gpuCapture is for an app that is launched: set launch too")
+	case starts && input.Run != "":
+		return nil, nil, E.New("run names an LLDB that is there; bundleId and pid start a new one")
+	}
 	return mcp.StartTaskFor(ctx, req, func(ctx context.Context, _ *mcp.ServerTask) (*mcp.CallToolResult, any, error) {
-		bridge, err := developer.OpenLLDB(ctx, devtools.BridgeOptions{Bundle: input.BundleID, PID: uint64(input.PID), Launch: input.Launch, Arguments: input.Arguments, Environment: input.Environment})
+		var text strings.Builder
+		var run *devtools.Run
+		if starts {
+			run, err = developer.StartLLDB(ctx, devtools.LLDBOptions{
+				Bundle: input.BundleID, PID: uint64(input.PID), Launch: input.Launch, Arguments: input.Arguments, Environment: input.Environment,
+				Program: input.Program, Sources: input.Sources, Progress: progressOf(ctx, req), GPU: input.GPUCapture,
+			})
+			if err != nil {
+				return nil, nil, err
+			}
+		} else if run, err = s.run(input.Run); err != nil {
+			return nil, nil, err
+		}
+		session, err := run.LLDB()
 		if err != nil {
 			return nil, nil, err
 		}
-		var text strings.Builder
-		text.WriteString("debugserver holds process " + strconv.FormatUint(bridge.PID, 10) + ", stopped, on 127.0.0.1:" + strconv.Itoa(bridge.Port) + ".\nIn LLDB:\n")
-		for _, command := range bridge.Commands() {
-			text.WriteString("  " + command + "\n")
+		if starts && len(input.Commands) == 0 {
+			text.WriteString(session.Where(ctx, session.State()) + "\n")
 		}
-		text.WriteString("Then set breakpoints and `continue`. The port serves one debugger session; detaching or quitting LLDB lets the process go on.\n")
-		text.WriteString("For an editor's debug adapter (lldb-dap), use an attach configuration whose attachCommands are those two lines.\n")
-		text.WriteString("LLDB reads every library's symbols from the device's memory when it connects, which takes seconds over USB and minutes over Wi-Fi.")
-		if bridge.Run != nil {
-			text.WriteString("\nThe app's output is gathered in run " + bridge.Run.ID + "; read it with app_output.")
+		results, state, err := session.Command(ctx, input.Commands, wait)
+		for _, result := range results {
+			text.WriteString("(lldb) " + result.Command + "\n")
+			for _, part := range []string{result.Output, result.Stop} {
+				if part != "" {
+					text.WriteString(part + "\n")
+				}
+			}
 		}
+		if err != nil {
+			return nil, nil, E.Cause(err, text.String())
+		}
+		if left := len(input.Commands) - len(results); left > 0 {
+			text.WriteString("the last " + strconv.Itoa(left) + " commands were not given: ")
+			if state.Ended {
+				text.WriteString("the process has ended\n")
+			} else {
+				text.WriteString("the app runs and did not stop within " + wait.String() + "\n")
+			}
+		}
+		text.WriteString(run.Status().Text())
 		return textResult(text.String()), nil, nil
 	})
+}
+
+// progressOf tells a client that asked for it what a call is at.
+func progressOf(ctx context.Context, req *mcp.CallToolRequest) func(text string) {
+	token := req.Params.GetProgressToken()
+	step := 0.0
+	return func(text string) {
+		if token != nil && text != "" {
+			step++
+			_ = req.Session.NotifyProgress(ctx, &mcp.ProgressNotificationParams{ProgressToken: token, Progress: step, Message: text})
+		}
+	}
+}
+
+func bridgeText(bridge *devtools.LLDBBridge) string {
+	var text strings.Builder
+	text.WriteString("debugserver holds process " + strconv.FormatUint(bridge.PID, 10) + ", stopped, on 127.0.0.1:" + strconv.Itoa(bridge.Port) + ".\nIn LLDB:\n")
+	for _, command := range bridge.Commands() {
+		text.WriteString("  " + command + "\n")
+	}
+	text.WriteString("Then set breakpoints and `continue`. The port serves one debugger session; detaching or quitting LLDB lets the process go on.\n")
+	text.WriteString("An LLDB of your own reads every library's symbols from the device's memory when it connects, which takes seconds over USB and minutes over Wi-Fi; without port, LLDB finds them on this computer.")
+	if bridge.Run != nil {
+		text.WriteString("\nThe app's output is gathered in run " + bridge.Run.ID + "; read it with app_output.")
+	}
+	return text.String()
 }
 
 func (s *Server) symbols(ctx context.Context, req *mcp.CallToolRequest, input symbolsInput) (*mcp.CallToolResult, any, error) {

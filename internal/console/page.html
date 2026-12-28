@@ -63,6 +63,23 @@
   #breakpoints button { height: 20px; padding: 0 6px; border: 1px solid var(--edge); border-radius: 6px; }
   #note { flex: none; padding: 4px 10px; min-height: 16px; border-top: 1px solid var(--edge); color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #note.error { color: var(--error); }
+  #overrides { flex: none; display: flex; flex-wrap: wrap; gap: 6px 14px; padding: 8px 10px; border-bottom: 1px solid var(--edge); }
+  #overrides label { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
+  /* Each gauge is one measure over the last minutes, on an axis of its own that starts at 0. */
+  #gauges { flex: none; display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 1px; background: var(--edge); border-bottom: 1px solid var(--edge); }
+  .gauge { position: relative; background: var(--panel); padding: 6px 10px 4px; min-width: 0; }
+  .gauge .name { color: var(--muted); }
+  .gauge .value { display: block; font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .gauge .more { display: block; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-height: 15px; }
+  .gauge svg { display: block; width: 100%; height: 34px; margin-top: 2px; overflow: visible; }
+  .gauge path.line { display: inline; fill: none; stroke: var(--accent); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+  .gauge path.area { fill: color-mix(in srgb, var(--accent) 14%, transparent); stroke: none; }
+  .gauge line { stroke: var(--edge); stroke-width: 1; vector-effect: non-scaling-stroke; }
+  .gauge line.at { stroke: var(--muted); }
+  #readings { flex: none; max-height: 180px; overflow: auto; background: var(--panel); border-bottom: 1px solid var(--edge); }
+  #readings table { border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  #readings th, #readings td { padding: 2px 12px; text-align: right; white-space: nowrap; }
+  #readings th { position: sticky; top: 0; background: var(--panel); color: var(--muted); font-weight: 500; }
   @media (max-width: 720px) { main { flex-direction: column; } #log { flex: 3; } aside { flex: 2; min-width: 0; max-width: none; border-left: none; border-top: 1px solid var(--edge); } }
 </style>
 </head>
@@ -80,6 +97,12 @@
     <button data-step="out" title="Until the function returns" disabled>Out</button>
   </span>
   <button id="stop" class="single" title="End the process" disabled>Stop</button>
+  <button id="gauge" class="single" title="Show what the app uses: processor, memory, energy, disk, network, graphics" disabled>Gauges</button>
+  <button id="table" class="single" title="Show the gauges' readings as a table" hidden>Table</button>
+  <button id="views" class="single" title="Show the app's views in space, as Xcode's view debugger does" disabled>Views</button>
+  <button id="memory" class="single" title="Look into the app's memory, as Xcode's memory graph does" disabled>Memory</button>
+  <button id="override" class="single" title="Change the app's appearance and text size, or have the device act as if it were hot or its network slow">Overrides</button>
+  <button id="gpu" class="single" title="Capture what the app has the GPU do, as Xcode's Metal debugger does">GPU</button>
   <span class="gap"></span>
   <input type="text" id="bundle" placeholder="Bundle identifier" spellcheck="false" size="26">
   <label class="check"><input type="checkbox" id="debug">Debug</label>
@@ -88,6 +111,16 @@
     <button id="attach" title="Attach the debugger to the running app">Attach</button>
   </span>
 </header>
+<div id="overrides" hidden>
+  <label>Appearance <select data-override="appearance"><option value="system">As on the device</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
+  <label>Text size <select data-override="textSize"><option value="system">As on the device</option>{{range .TextSizes}}<option value="{{.}}">{{.}}</option>{{end}}</select></label>
+  <label>Bold text <select data-override="boldText"><option value="system">As on the device</option><option value="on">On</option><option value="off">Off</option></select></label>
+  <label>Contrast <select data-override="contrast"><option value="system">As on the device</option><option value="high">High</option><option value="normal">Normal</option></select></label>
+  <label>Direction <select data-override="direction"><option value="system">As on the device</option><option value="rightToLeft">Right to left</option><option value="leftToRight">Left to right</option></select></label>
+  <label>Device condition <select id="condition" disabled><option value="">None</option></select></label>
+</div>
+<div id="gauges" hidden></div>
+<div id="readings" hidden></div>
 <main>
   <section id="log">
     <div id="filters">
@@ -224,6 +257,9 @@
     element("pause").disabled = !(running && debugged);
     for (const button of document.querySelectorAll("[data-step]")) button.disabled = !stopped;
     element("stop").disabled = !status || status.state === "ended";
+    element("views").disabled = !status || status.state === "ended";
+    element("memory").disabled = !status || status.state === "ended";
+    element("gauge").disabled = !status || (status.state === "ended" && !gaugesOn);
     const stack = element("stack");
     if (!status || !debugged) stack.textContent = status && status.state === "ended" ? "The process ended" + (status.outcome ? ": " + status.outcome : "") + "." : "No debugger.";
     else if (running) stack.textContent = "Running.";
@@ -312,6 +348,152 @@
   element("pause").onclick = act("pause");
   for (const button of document.querySelectorAll("[data-step]")) button.onclick = act("step", button.dataset.step);
   element("stop").onclick = act("stop");
+  element("memory").onclick = () => { location.href = base + "memory/?" + query + "&run=" + encodeURIComponent(shown); };
+  element("gpu").onclick = () => { location.href = base + "gpu/?" + query + "&run=" + encodeURIComponent(shown); };
+  element("views").onclick = () => { location.href = base + "views/?" + query + "&run=" + encodeURIComponent(shown); };
+
+  // The gauges: a tile for each measure, with its last value and its course. The pointer over
+  // one shows the values of that moment on all of them.
+  const bytes = (n) => { let unit = "B"; for (const next of ["kB", "MB", "GB"]) { if (n < 1000) break; n /= 1000; unit = next; } return (unit === "B" ? Math.round(n) : n.toFixed(1)) + " " + unit; };
+  const rate = (field) => (reading, before) => before ? Math.max(0, reading[field] - before[field]) / Math.max(0.2, (new Date(reading.at) - new Date(before.at)) / 1000) : 0;
+  const both = (a, b) => (reading, before) => rate(a)(reading, before) + rate(b)(reading, before);
+  const measures = [
+    { name: "CPU", least: 100, value: (r) => r.cpu, text: (v) => v.toFixed(1) + " %", more: (r) => "100 % is one of " + r.cores + " cores" },
+    { name: "Memory", least: 1e7, value: (r) => r.memory, text: bytes, more: (r) => r.threads + " threads" },
+    { name: "Energy", least: 20, value: (r) => r.energy.total, text: (v) => v.toFixed(0), more: (r) => "processor " + r.energy.cpu.toFixed(0) + ", graphics " + r.energy.gpu.toFixed(0) + ", network " + r.energy.network.toFixed(0) },
+    { name: "Disk", least: 1e5, value: both("diskRead", "diskWritten"), text: (v) => bytes(v) + "/s", more: (r) => bytes(r.diskRead) + " read, " + bytes(r.diskWritten) + " written" },
+    { name: "Network", least: 1e4, value: both("received", "sent"), text: (v) => bytes(v) + "/s", more: (r) => bytes(r.received) + " received, " + bytes(r.sent) + " sent" },
+    { name: "Frames, whole screen", least: 60, value: (r) => r.frames, text: (v) => v.toFixed(0) + "/s", more: (r) => "graphics " + r.gpu.toFixed(0) + " %, heat " + (["nominal", "fair", "serious", "critical"][r.energy.thermal] || "unknown") },
+  ];
+  const gaugesView = element("gauges");
+  const gaugesShown = 120;
+  let gaugesOn = false, gaugesOf = "", readings = [], pointed = -1, asTable = false;
+  const tiles = measures.map((measure) => {
+    const tile = document.createElement("div");
+    tile.className = "gauge";
+    tile.innerHTML = '<span class="name"></span><span class="value">–</span><span class="more"></span><svg viewBox="0 0 100 34" preserveAspectRatio="none" role="img"><line x1="0" y1="33.5" x2="100" y2="33.5"/><path class="area"/><path class="line"/><line class="at" y1="0" y2="34" hidden/></svg>';
+    tile.querySelector(".name").textContent = measure.name;
+    tile.onpointermove = (event) => {
+      const box = tile.querySelector("svg").getBoundingClientRect();
+      const view = readings.slice(-gaugesShown);
+      const slot = Math.round((event.clientX - box.left) / box.width * (gaugesShown - 1)) - (gaugesShown - view.length);
+      pointed = Math.max(0, Math.min(view.length - 1, slot));
+      drawGauges();
+    };
+    tile.onpointerleave = () => { pointed = -1; drawGauges(); };
+    return tile;
+  });
+  const table = document.createElement("table");
+  const drawGauges = () => {
+    const view = readings.slice(-gaugesShown), before = readings.slice(-gaugesShown - 1, -view.length)[0];
+    const at = pointed >= 0 && pointed < view.length ? pointed : view.length - 1;
+    measures.forEach((measure, index) => {
+      const tile = tiles[index];
+      if (!view.length) { tile.querySelector(".value").textContent = "–"; return; }
+      const values = view.map((reading, i) => measure.value(reading, i ? view[i - 1] : before));
+      const top = Math.max(measure.least, ...values) * 1.05;
+      const x = (i) => (gaugesShown - view.length + i) / (gaugesShown - 1) * 100;
+      const points = values.map((value, i) => x(i).toFixed(2) + "," + (33.5 - value / top * 32).toFixed(2));
+      tile.querySelector(".line").setAttribute("d", "M" + points.join("L"));
+      tile.querySelector(".area").setAttribute("d", "M" + x(0).toFixed(2) + ",33.5L" + points.join("L") + "L" + x(view.length - 1).toFixed(2) + ",33.5Z");
+      const mark = tile.querySelector(".at");
+      mark.toggleAttribute("hidden", pointed < 0);
+      mark.setAttribute("x1", x(at)); mark.setAttribute("x2", x(at));
+      const text = measure.text(values[at]);
+      tile.querySelector(".value").textContent = text;
+      tile.querySelector(".more").textContent = pointed < 0 ? measure.more(view[at]) : stamp(view[at].at).slice(0, 8);
+      tile.querySelector("svg").setAttribute("aria-label", measure.name + ": " + text + ", at most " + measure.text(Math.max(...values)));
+    });
+    element("readings").hidden = !asTable || !gaugesOn;
+    if (asTable) {
+      const cells = (kind, texts) => "<tr>" + texts.map((text) => "<" + kind + ">" + text + "</" + kind + ">").join("") + "</tr>";
+      const rows = view.map((reading, i) => cells("td", [stamp(reading.at).slice(0, 8), ...measures.map((measure) => measure.text(measure.value(reading, i ? view[i - 1] : before)))]));
+      table.innerHTML = "<thead>" + cells("th", ["Time", ...measures.map((measure) => measure.name)]) + "</thead><tbody>" + rows.reverse().join("") + "</tbody>";
+      element("readings").replaceChildren(table);
+    }
+  };
+  gaugesView.append(...tiles);
+  const followGauges = async () => {
+    while (gaugesOn) {
+      if (!shown) { await new Promise((resolve) => setTimeout(resolve, 500)); continue; }
+      if (gaugesOf !== shown) { gaugesOf = shown; readings = []; drawGauges(); }
+      const of = shown;
+      try {
+        const since = readings.length ? readings[readings.length - 1].at : "";
+        const response = await fetch(base + "gauges?" + query + "&run=" + encodeURIComponent(of) + "&since=" + encodeURIComponent(since));
+        if (!response.ok) throw new Error(await response.text());
+        const answer = await response.json();
+        if (of !== shown) continue;
+        if (answer.error) {
+          if (!status || status.state !== "ended") say(answer.error, true);
+          await new Promise((resolve) => setTimeout(resolve, 2000));
+          continue;
+        }
+        readings = readings.concat(answer.readings).slice(-1800);
+        drawGauges();
+      } catch (error) {
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+      }
+    }
+  };
+  // What the app is told to look like lasts until it ends, so another run begins without it.
+  const overridden = document.querySelectorAll("[data-override]"), condition = element("condition");
+  let overriddenRun = "";
+  const freshOverrides = () => {
+    if (overriddenRun === shown) return;
+    overriddenRun = shown;
+    for (const each of overridden) each.value = "system";
+  };
+  for (const each of overridden) {
+    each.onchange = async () => {
+      freshOverrides();
+      const chosenValue = each.value;
+      say("Changing the app…");
+      const text = await command("override", "", { environment: { [each.dataset.override]: chosenValue } });
+      if (text === null) each.value = "system"; else say("The app is now: " + text.split("\n").join("; "));
+    };
+  }
+  const readConditions = async () => {
+    try {
+      const response = await fetch(base + "conditions?" + query);
+      if (!response.ok) throw new Error(await response.text());
+      const answer = await response.json();
+      if (answer.error) { say(answer.error, true); return; }
+      const none = document.createElement("option");
+      none.value = ""; none.textContent = "None";
+      condition.replaceChildren(none, ...answer.conditions.map((kind) => {
+        const group = document.createElement("optgroup");
+        group.label = kind.name;
+        group.append(...(kind.profiles || []).map((profile) => {
+          const option = document.createElement("option");
+          option.value = profile.id; option.textContent = profile.name; option.title = profile.description || ""; option.selected = profile.active;
+          return option;
+        }));
+        return group;
+      }));
+      condition.disabled = false;
+    } catch (error) {
+      say(String(error.message || error), true);
+    }
+  };
+  condition.onchange = async () => {
+    say(condition.value ? "Beginning the condition…" : "Ending the condition…");
+    const text = await command("condition", condition.value);
+    if (text === null) readConditions(); else say(text);
+  };
+  element("override").onclick = () => {
+    const panel = element("overrides");
+    panel.hidden = !panel.hidden;
+    element("override").classList.toggle("on", !panel.hidden);
+    if (!panel.hidden) { freshOverrides(); readConditions(); }
+  };
+  element("gauge").onclick = () => {
+    gaugesOn = element("gauge").classList.toggle("on");
+    gaugesView.hidden = element("table").hidden = !gaugesOn;
+    element("readings").hidden = !gaugesOn || !asTable;
+    if (gaugesOn) followGauges();
+  };
+  element("table").onclick = () => { asTable = element("table").classList.toggle("on"); drawGauges(); };
 
   const begin = (name) => async () => {
     const bundle = element("bundle").value.trim();

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/swipt-automation/swipt/internal/coredevice/instruments"
 	"github.com/swipt-automation/swipt/internal/debugger"
 	"github.com/swipt-automation/swipt/internal/devtools"
 )
@@ -74,6 +75,18 @@ func (c *console) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if name, ofViews := strings.CutPrefix(r.URL.Path+"/", ViewsPath); ofViews {
+		c.serveViews(w, r, strings.TrimSuffix(name, "/"))
+		return
+	}
+	if name, found := ofGPU(r.URL.Path); found {
+		c.serveGPU(w, r, name)
+		return
+	}
+	if name, ofMemory := strings.CutPrefix(r.URL.Path+"/", MemoryPath); ofMemory {
+		c.serveMemory(w, r, strings.TrimSuffix(name, "/"))
+		return
+	}
 	switch strings.TrimPrefix(r.URL.Path, Path) {
 	case "", "/":
 		if r.Method != http.MethodGet {
@@ -83,11 +96,18 @@ func (c *console) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'")
-		_ = page.Execute(w, struct{ Token, Base string }{c.options.Token, Path + "/"})
+		_ = page.Execute(w, struct {
+			Token, Base string
+			TextSizes   []string
+		}{c.options.Token, Path + "/", devtools.TextSizes()})
 	case "/state":
 		c.state(w, r)
 	case "/command":
 		c.command(w, r)
+	case "/gauges":
+		c.gauges(w, r)
+	case "/conditions":
+		c.conditions(w, r)
 	default:
 		http.NotFound(w, r)
 	}
@@ -190,13 +210,63 @@ func (c *console) state(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, answer)
 }
 
+type gaugesAnswer struct {
+	Run      string             `json:"run,omitempty"`
+	Readings []devtools.Reading `json:"readings"`
+	Error    string             `json:"error,omitempty"`
+}
+
+// gauges answers what a run used since the last reading the page has, waiting for the next.
+func (c *console) gauges(w http.ResponseWriter, r *http.Request) {
+	query := r.URL.Query()
+	run, err := c.options.Developer.Run(query.Get("run"))
+	if err != nil {
+		writeJSON(w, http.StatusOK, gaugesAnswer{Error: err.Error()})
+		return
+	}
+	since, _ := time.Parse(time.RFC3339Nano, query.Get("since"))
+	readings, err := run.Gauges(r.Context(), since, gaugesWait)
+	answer := gaugesAnswer{Run: run.ID, Readings: readings}
+	if err != nil {
+		answer.Error = err.Error()
+	}
+	if answer.Readings == nil {
+		answer.Readings = []devtools.Reading{}
+	}
+	writeJSON(w, http.StatusOK, answer)
+}
+
+// gaugesWait is how long a request for the gauges waits for a reading.
+const gaugesWait = 10 * time.Second
+
+type conditionsAnswer struct {
+	Conditions []instruments.Condition `json:"conditions"`
+	Error      string                  `json:"error,omitempty"`
+}
+
+// conditions answers what the device can act as if it were in, and what it is in.
+func (c *console) conditions(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), commandWithin)
+	defer cancel()
+	conditions, err := c.options.Developer.DeviceConditions(ctx)
+	answer := conditionsAnswer{Conditions: conditions}
+	if err != nil {
+		answer.Error = err.Error()
+	}
+	if answer.Conditions == nil {
+		answer.Conditions = []instruments.Condition{}
+	}
+	writeJSON(w, http.StatusOK, answer)
+}
+
 // commandRequest is what the page asks the run or its debugger to do.
 type commandRequest struct {
 	Run     string `json:"run"`
 	Command string `json:"command"`
 	// Argument is the command's: a breakpoint, an expression, a kind of step, a bundle.
 	Argument string `json:"argument"`
-	// Debug, Arguments and Environment are a start's.
+	// Debug, Arguments and Environment are a start's. The environment of an override is what
+	// is changed of the app's appearance.
 	Debug       bool              `json:"debug"`
 	Arguments   []string          `json:"arguments"`
 	Environment map[string]string `json:"environment"`
@@ -272,12 +342,24 @@ func (c *console) run(ctx context.Context, request commandRequest) (string, erro
 			return "", err
 		}
 		return run.Status().Text(), nil
+	case "condition":
+		if request.Argument == "" {
+			return "the device is as it was", developer.EndDeviceCondition(ctx)
+		}
+		condition, profile, err := developer.SetDeviceCondition(ctx, request.Argument)
+		if err != nil {
+			return "", err
+		}
+		return condition.Name + ": " + profile.Name, nil
 	}
 	run, err := developer.Run(request.Run)
 	if err != nil {
 		return "", err
 	}
 	switch request.Command {
+	case "override":
+		given := request.Environment
+		return run.Override(ctx, devtools.Environment{Appearance: given["appearance"], TextSize: given["textSize"], Bold: given["boldText"], Contrast: given["contrast"], Direction: given["direction"]})
 	case "stop":
 		return "", run.Stop(ctx)
 	case "detach":
