@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"runtime/debug"
@@ -218,6 +219,15 @@ func (s *Server) Serve(listener net.Listener, prefix string, credential *Credent
 	}
 	s.servers = append(s.servers, server)
 	s.access.Unlock()
+	if s.options.Developer != nil && credential == nil {
+		// An editor on this computer debugs through the same port. A listener that asks for a
+		// token has none to ask an editor for, and serves none.
+		listener = newSniffListener(listener, func(conn net.Conn) {
+			if err := s.options.Developer.ServeEditor(conn); err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+				s.options.Logger.Debug("editor: ", err)
+			}
+		})
+	}
 	tracked := &trackedListener{Listener: listener, conns: make(map[*trackedConn]struct{})}
 	err := server.Serve(tracked)
 	s.access.Lock()

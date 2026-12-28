@@ -1,0 +1,82 @@
+{
+  "name": "swipt-debug",
+  "displayName": "Swipt: debug on iPhone",
+  "description": "Debug apps on an iPhone or iPad with LLDB, through the Swipt server of this computer.",
+  "version": "1.0.0",
+  "publisher": "swipt",
+  "license": "GPL-3.0-or-later",
+  "engines": { "vscode": "^1.80.0" },
+  "categories": ["Debuggers"],
+  "main": "./extension.js",
+  "activationEvents": ["onDebugResolve:swipt", "onDebugInitialConfigurations"],
+  "contributes": {
+    "breakpoints": [
+      { "language": "swift" },
+      { "language": "objective-c" },
+      { "language": "objective-cpp" },
+      { "language": "c" },
+      { "language": "cpp" }
+    ],
+    "configuration": {
+      "title": "Swipt",
+      "properties": {
+        "swipt.port": {
+          "type": "integer",
+          "default": 0,
+          "description": "The port of the Swipt server on this computer; 0 takes the one it is running on."
+        }
+      }
+    },
+    "debuggers": [
+      {
+        "type": "swipt",
+        "label": "iPhone (Swipt)",
+        "languages": ["swift", "objective-c", "objective-cpp", "c", "cpp"],
+        "configurationAttributes": {
+          "launch": {
+            "required": ["bundleId"],
+            "properties": {
+              "bundleId": { "type": "string", "description": "The app's bundle identifier. The app is installed on the device and signed for development." },
+              "program": { "type": "string", "description": "The app's build on this computer: its .app, .ipa, dSYM or build folder. One that Swipt installed is found by itself." },
+              "args": { "type": "array", "items": { "type": "string" }, "description": "Arguments for the app." },
+              "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Environment variables for the app." },
+              "sources": { "type": "array", "items": { "type": "string" }, "description": "Folders with the app's sources besides the workspace, for a build made on another computer." },
+              "stopOnEntry": { "type": "boolean", "default": false, "description": "Stop before any of the app's code runs." },
+              "logLevel": { "type": "string", "enum": ["debug", "info", "default", "error", "fault", "none"], "default": "default", "description": "The least severe entries of the app's log to show." },
+              "systemLog": { "type": "boolean", "default": false, "description": "Show the log entries of Apple's own frameworks too." },
+              "diagnostics": { "type": "boolean", "default": true, "description": "Check that the interface is only used on the main thread, and record where the work of dispatch queues comes from." },
+              "gpuCapture": { "type": "boolean", "default": false, "description": "Start the app so that its use of Metal can be captured, on the console's page or by an agent. It makes Metal slower." },
+              "initCommands": { "type": "array", "items": { "type": "string" }, "description": "LLDB commands to run before the app starts." },
+              "sourceMap": { "type": "array", "description": "Pairs of folders, from the build's to this computer's, over the ones found." }
+            }
+          },
+          "attach": {
+            "properties": {
+              "bundleId": { "type": "string", "description": "The bundle identifier of the running app." },
+              "pid": { "type": "integer", "description": "Or a process's identifier." },
+              "session": { "type": "string", "description": "Or the run an agent debugs already, to share its LLDB." },
+              "program": { "type": "string", "description": "The app's build on this computer: its .app, .ipa, dSYM or build folder." },
+              "sources": { "type": "array", "items": { "type": "string" }, "description": "Folders with the app's sources besides the workspace." },
+              "logLevel": { "type": "string", "enum": ["debug", "info", "default", "error", "fault", "none"], "default": "default", "description": "The least severe entries of the app's log to show." }
+            }
+          }
+        },
+        "initialConfigurations": [
+          { "type": "swipt", "request": "launch", "name": "Run on iPhone", "bundleId": "com.example.app" }
+        ],
+        "configurationSnippets": [
+          {
+            "label": "iPhone: run an app",
+            "description": "Launch an app on the iPhone and debug it",
+            "body": { "type": "swipt", "request": "launch", "name": "Run on iPhone", "bundleId": "^\"${1:com.example.app}\"" }
+          },
+          {
+            "label": "iPhone: attach to an app",
+            "description": "Debug an app that runs on the iPhone",
+            "body": { "type": "swipt", "request": "attach", "name": "Attach on iPhone", "bundleId": "^\"${1:com.example.app}\"" }
+          }
+        ]
+      }
+    ]
+  }
+}

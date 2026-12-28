@@ -50,6 +50,7 @@ func main() {
 	pairCommand.Flags().StringVarP(&pairOptions.Device, "device", "d", "", "the device, by name or UDID")
 	pairCommand.Flags().StringVarP(&pairOutput, "output", "o", "", "write record to FILE (default: stdout)")
 	command.AddCommand(pairCommand)
+	command.AddCommand(editorCommands()...)
 	if guest := guestCommand(); guest != nil {
 		command.AddCommand(guest)
 	}

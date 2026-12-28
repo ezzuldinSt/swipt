@@ -47,6 +47,24 @@ func loadSettings(directory string) (settings, error) {
 	return loaded, loaded.save(directory)
 }
 
+// ServerPort is the port the server of this computer listens on, as it keeps it: for a
+// program of ours that talks to it.
+func ServerPort() (int, error) {
+	directory, _, err := directories()
+	if err != nil {
+		return 0, err
+	}
+	data, err := os.ReadFile(filepath.Join(directory, settingsFile))
+	if err != nil {
+		return 0, E.Cause(err, "find the Swipt server of this computer; it has not run yet")
+	}
+	var stored settings
+	if err = json.Unmarshal(data, &stored); err != nil {
+		return 0, E.Cause(err, "read ", settingsFile)
+	}
+	return stored.Port, nil
+}
+
 func (s settings) save(directory string) error {
 	data, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
