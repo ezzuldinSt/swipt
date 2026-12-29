@@ -15,7 +15,6 @@ import (
 	"github.com/swipt-automation/swipt/internal/coredevice/afc"
 	"github.com/swipt-automation/swipt/internal/coredevice/housearrest"
 	"github.com/swipt-automation/swipt/internal/gputrace"
-	"github.com/swipt-automation/swipt/internal/lldb"
 )
 
 // Xcode replays a capture on the device it was made on: it plays the frame up to a draw call and
@@ -55,7 +54,7 @@ var replayCommands = []string{
 		"    if top:",
 		"        options.SetTopLevel(True)",
 		"    else:",
-		"        options.SetPrefix('extern \"C\" const char *swiptReplayLoad(const char *, unsigned long, unsigned long, unsigned long); extern \"C\" const char *swiptReplayFetch(const unsigned long *, unsigned long, const char *); extern \"C\" const char *swiptReplayTime(unsigned long, unsigned long, unsigned long, unsigned long, unsigned long); extern \"C\" unsigned long swiptDeviceAt(void);')",
+		"        options.SetPrefix('extern \"C\" const char *swiptReplayLoad(const char *, unsigned long, unsigned long, unsigned long); extern \"C\" const char *swiptReplayFetch(const unsigned long *, unsigned long, const char *); extern \"C\" const char *swiptReplayTime(const unsigned long *, const unsigned long *, unsigned long, unsigned long); extern \"C\" const char *swiptReplayPixel(const unsigned long *, const unsigned long *, unsigned long, unsigned long, unsigned long, unsigned long); extern \"C\" const char *swiptReplayCosts(const unsigned long *, const unsigned long *, unsigned long, unsigned long); extern \"C\" const char *swiptReplayUpdate(unsigned long, unsigned long, const char *, const char *, bool); extern \"C\" const char *swiptReplayTrace(const unsigned long *, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long); extern \"C\" unsigned long swiptDeviceAt(void);')",
 		// The engine needs the app's other threads to run, and one that comes to a breakpoint
 		// would end the call.
 		"    target = debugger.GetSelectedTarget()",
@@ -72,7 +71,13 @@ var replayCommands = []string{
 		"    value = swipt_replay_value(debugger, command, False)",
 		"    error = lldb.SBError()",
 		"    text = process.ReadCStringFromMemory(value.GetValueAsUnsigned(), 4194304, error) if value.GetValueAsUnsigned() else ''",
-		"    result.AppendMessage('error: %s' % value.GetError() if value.GetError().Fail() else 'text ' + text)",
+		"    failure = str(value.GetError())",
+		// LLDB names the thread that asked, and not another that ended it.
+		"    for thread in process if value.GetError().Fail() else []:",
+		"        if thread.GetStopReason() == lldb.eStopReasonException:",
+		"            frame = thread.GetFrameAtIndex(0)",
+		"            failure = 'the engine crashed, so start the app anew for the next replay: %s in %s of %s' % (thread.GetStopDescription(256), frame.GetFunctionName(), frame.GetModule().GetFileSpec().GetFilename())",
+		"    result.AppendMessage('error: ' + failure if value.GetError().Fail() else 'text ' + text)",
 		"def swipt_replay_start(debugger, command, result, internal_dict):",
 		"    target = debugger.GetSelectedTarget()",
 		"    engine = swipt_replay_value(debugger, '(void *)dlopen(\"" + replayEngine + "\", 1)', False)",
@@ -124,7 +129,7 @@ var replayCommands = []string{
 // gpuReplay is the engine in an app.
 type gpuReplay struct {
 	// adapter is the LLDB that knows it: another that took over has to be told.
-	adapter *lldb.Adapter
+	adapter debugAdapter
 	// functions are the addresses the engine is started with, as they are passed on.
 	functions string
 	// folder is the capture that is open, and temporary the app's folder for files.
@@ -166,11 +171,20 @@ func bundleOf(capture *GPUCapture) string {
 	return strings.Join(parts[:len(parts)-2], "-")
 }
 
+// call answers a call of the capture by its number.
+func (c *GPUCapture) call(index int) (*gputrace.Call, error) {
+	if index < 0 || index >= len(c.Trace.Calls) {
+		return nil, E.New("the capture's calls are 0 to ", len(c.Trace.Calls)-1)
+	}
+	return c.Trace.Calls[index], nil
+}
+
 // ReplayAt answers what to look at right before or after a call: what it may change, or one
 // object; and how many of the capture's calls are made by then.
 func (c *GPUCapture) ReplayAt(index int, before bool, object string) (targets []gputrace.Target, calls int, err error) {
-	if index < 0 || index >= len(c.Trace.Calls) {
-		return nil, 0, E.New("the capture's calls are 0 to ", len(c.Trace.Calls)-1)
+	call, err := c.call(index)
+	if err != nil {
+		return nil, 0, err
 	}
 	calls = index + 1
 	if before {
@@ -183,7 +197,7 @@ func (c *GPUCapture) ReplayAt(index int, before bool, object string) (targets []
 		}
 		return []gputrace.Target{{Object: named}}, calls, nil
 	}
-	if targets = c.Trace.Targets(c.Trace.Calls[index]); len(targets) == 0 {
+	if targets = c.Trace.Targets(call); len(targets) == 0 {
 		return nil, 0, E.New("call #", index, " changes nothing the capture tells of: choose a draw call, a dispatch or a copy, or name an object")
 	}
 	return targets, calls, nil
@@ -191,54 +205,152 @@ func (c *GPUCapture) ReplayAt(index int, before bool, object string) (targets []
 
 // ReplayTargets plays a capture up to the point where a number of its calls are made and answers
 // what the targets hold then.
-func (r *Run) ReplayTargets(ctx context.Context, capture *GPUCapture, targets []gputrace.Target, calls int) ([]gputrace.Replayed, error) {
-	numbers := make([]string, 0, len(targets)*10)
-	for _, target := range targets {
-		request, err := capture.Trace.ReplayRequest(target, calls, replayPicture)
-		if err != nil {
-			return nil, err
-		}
-		for _, number := range request {
-			numbers = append(numbers, strconv.FormatUint(number, 10))
-		}
-	}
+func (r *Run) ReplayTargets(ctx context.Context, capture *GPUCapture, targets []gputrace.Target, calls int) (replayed []gputrace.Replayed, err error) {
 	if len(targets) == 0 {
 		return nil, E.New("there is nothing to look at")
 	}
-	var replayed []gputrace.Replayed
-	err := r.replaying(ctx, capture, func(c *gpuCapture, files *afc.Client) error {
-		file := path.Join(c.l.replay.temporary, "swipt-"+time.Now().Format("150405.000")+".replayed")
-		remote, err := inContainer(file)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = files.Remove(remote) }()
-		if err = c.replay(ctx, "unsigned long swiptList_[] = {"+strings.Join(numbers, ",")+"}; (const char *)swiptReplayFetch(swiptList_, "+strconv.Itoa(len(targets))+", "+strconv.Quote(file)+")"); err != nil {
-			return err
-		}
-		data, err := files.ReadFile(remote)
-		if err != nil {
-			return err
-		}
-		replayed, err = gputrace.ReadReplayed(data, targets)
-		if err == nil && len(replayed) == 0 {
-			err = E.New("the engine answers nothing of ", targets[0].Object.Title(), " there")
-		}
+	err = r.replaying(ctx, capture, func(c *gpuCapture, _ *afc.Client) error {
+		replayed, err = c.targets(ctx, capture, targets, calls)
 		return err
 	})
 	return replayed, err
 }
 
+// targets is ReplayTargets in an app whose engine has the capture open.
+func (c *gpuCapture) targets(ctx context.Context, capture *GPUCapture, targets []gputrace.Target, calls int) ([]gputrace.Replayed, error) {
+	requests := make([][10]uint64, 0, len(targets))
+	for _, target := range targets {
+		request, err := capture.Trace.ReplayRequest(target, calls, replayPicture)
+		if err != nil {
+			return nil, err
+		}
+		requests = append(requests, request)
+	}
+	data, err := c.fetch(ctx, requests)
+	if err != nil {
+		return nil, err
+	}
+	replayed, err := gputrace.ReadReplayed(data, targets)
+	for _, one := range replayed {
+		if one.Target.Object.Class == "MTLBuffer" && c.l.moved != nil {
+			c.l.moved.Back(one.Data)
+		}
+	}
+	if err == nil && len(replayed) == 0 {
+		err = E.New("the engine answers nothing of ", targets[0].Object.Title(), " there")
+	}
+	return replayed, err
+}
+
+// fetch has swiptReplayFetch ask the engine and answers what it answers, by a file.
+func (c *gpuCapture) fetch(ctx context.Context, requests [][10]uint64) ([]byte, error) {
+	numbers := make([]string, 0, len(requests)*10)
+	for _, request := range requests {
+		for _, number := range request {
+			numbers = append(numbers, strconv.FormatUint(number, 10))
+		}
+	}
+	file := path.Join(c.l.replay.temporary, "swipt-"+time.Now().Format("150405.000")+".replayed")
+	remote, err := inContainer(file)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = c.files.Remove(remote) }()
+	if err = c.replay(ctx, "unsigned long swiptList_[] = {"+strings.Join(numbers, ",")+"}; (const char *)swiptReplayFetch(swiptList_, "+strconv.Itoa(len(requests))+", "+strconv.Quote(file)+")"); err != nil {
+		return nil, err
+	}
+	return c.files.ReadFile(remote)
+}
+
+// PixelAt answers the texture in which a pixel is looked for: a named one, or what a call draws
+// into, or what the capture shows on the screen.
+func (c *GPUCapture) PixelAt(index *int, object string) (gputrace.Target, error) {
+	if object != "" {
+		named, err := c.Trace.Named(object)
+		if err != nil {
+			return gputrace.Target{}, err
+		}
+		return gputrace.Target{Object: named}, nil
+	}
+	if index == nil {
+		return c.Trace.PixelTarget(nil)
+	}
+	if *index < 0 || *index >= len(c.Trace.Calls) {
+		return gputrace.Target{}, E.New("the capture's calls are 0 to ", len(c.Trace.Calls)-1)
+	}
+	return c.Trace.PixelTarget(c.Trace.Calls[*index])
+}
+
+const (
+	// pixelSteps is how many points of a capture a pixel is looked at, the last ones. For each
+	// the whole texture is read by the engine.
+	pixelSteps = 2000
+	// pixelWithin is how long the app is asked at one go, about.
+	pixelWithin = 5 * time.Second
+)
+
+// ReplayPixel plays a capture from call to call and answers which of them changed a pixel, and to
+// what.
+func (r *Run) ReplayPixel(ctx context.Context, capture *GPUCapture, target gputrace.Target, x, y int, progress func(string)) (*gputrace.PixelHistory, error) {
+	request, column, row, size, err := capture.Trace.PixelRequest(target, x, y)
+	if err != nil {
+		return nil, err
+	}
+	steps := capture.Trace.PixelSteps(target)
+	if len(steps) == 0 {
+		return nil, E.New("nothing in the capture draws into ", target.Object.Title(), " or copies to it")
+	}
+	history := &gputrace.PixelHistory{Target: target, X: x, Y: y}
+	if len(steps) > pixelSteps {
+		history.Earlier = len(steps) - pixelSteps
+		steps = steps[history.Earlier:]
+	}
+	numbers := make([]string, len(request))
+	for index, number := range request {
+		numbers[index] = strconv.FormatUint(number, 10)
+	}
+	var text strings.Builder
+	err = r.replaying(ctx, capture, func(c *gpuCapture, _ *afc.Client) error {
+		for from, count := 0, 8; from < len(steps); {
+			calls := make([]string, 0, count)
+			for _, step := range steps[from:min(from+count, len(steps))] {
+				calls = append(calls, strconv.Itoa(step.Calls)+","+strconv.FormatUint(target.Object.NumberAt(step.Calls), 10))
+			}
+			if progress != nil && from > 0 {
+				progress("looked at the pixel after " + strconv.Itoa(from) + " of " + strconv.Itoa(len(steps)) + " steps")
+			}
+			at := time.Now()
+			told, err := c.replayed(ctx, "unsigned long swiptRequest_[] = {"+strings.Join(numbers, ",")+"}, swiptCalls_[] = {"+strings.Join(calls, ",")+"}; (const char *)swiptReplayPixel(swiptRequest_, swiptCalls_, "+
+				strconv.Itoa(len(calls))+", "+strconv.Itoa(column)+", "+strconv.Itoa(row)+", "+strconv.Itoa(size)+")")
+			if err != nil {
+				return err
+			}
+			text.WriteString(told + "\n")
+			from += len(calls)
+			took := max(time.Since(at), time.Millisecond)
+			count = min(max(int(time.Duration(len(calls))*pixelWithin/took), 1), 4*count, 256)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err = history.ReadPixels(text.String(), steps); err != nil {
+		return nil, err
+	}
+	return history, nil
+}
+
 // ReplayTimes plays a capture several times and answers how long the GPU takes for each pass.
 func (r *Run) ReplayTimes(ctx context.Context, capture *GPUCapture) ([]gputrace.PassTime, error) {
-	kind, number, found := capture.Trace.AnyResource()
-	if !found || len(capture.Trace.Calls) == 0 {
+	first, request, found := capture.Trace.WholeRequests()
+	if !found {
 		return nil, E.New("the capture has nothing to replay it by: no texture or buffer that was there before")
 	}
 	passes, _, _, _ := capture.Trace.Counts()
 	var times []gputrace.PassTime
 	err := r.replaying(ctx, capture, func(c *gpuCapture, _ *afc.Client) error {
-		text, err := c.replayed(ctx, "(const char *)swiptReplayTime("+strconv.FormatUint(kind, 10)+", "+strconv.FormatUint(number, 10)+", "+strconv.Itoa(len(capture.Trace.Calls)-1)+", "+strconv.Itoa(replayRounds)+", "+strconv.Itoa(2*passes+64)+")")
+		text, err := c.replayed(ctx, swiptNumbers("swiptFirst_", first)+swiptNumbers("swiptWanted_", request)+"(const char *)swiptReplayTime(swiptFirst_, swiptWanted_, "+strconv.Itoa(replayRounds)+", "+strconv.Itoa(2*passes+64)+")")
 		if err != nil {
 			return err
 		}
@@ -246,6 +358,77 @@ func (r *Run) ReplayTimes(ctx context.Context, capture *GPUCapture) ([]gputrace.
 		return err
 	})
 	return times, err
+}
+
+// swiptNumbers is a request as the functions of replay.mm take it, by a name.
+func swiptNumbers(name string, request [10]uint64) string {
+	numbers := make([]string, len(request))
+	for index, number := range request {
+		numbers[index] = strconv.FormatUint(number, 10)
+	}
+	return "unsigned long " + name + "[] = {" + strings.Join(numbers, ",") + "}; "
+}
+
+const (
+	// costRounds is how often each call is timed, and costCalls how many of a pass are at most.
+	costRounds = 5
+	costCalls  = 1000
+	// costChunk is how many are timed at one go.
+	costChunk = 256
+)
+
+// ReplayCosts plays the pass that a call is in several times, one call after another, and answers
+// how long the GPU takes for each that has it do something.
+func (r *Run) ReplayCosts(ctx context.Context, capture *GPUCapture, index int, progress func(string)) (*gputrace.PassCosts, error) {
+	call, err := capture.call(index)
+	if err != nil {
+		return nil, err
+	}
+	costs, err := capture.Trace.CostsOf(call, costCalls)
+	if err != nil {
+		return nil, err
+	}
+	last := costs.Calls[len(costs.Calls)-1].Call
+	request, found := capture.Trace.CallRequest(last, last.Index+1)
+	if !found {
+		return nil, E.New("the capture has nothing to replay it by: no texture or buffer that was there before")
+	}
+	passes, _, _, _ := capture.Trace.Counts()
+	err = r.replaying(ctx, capture, func(c *gpuCapture, _ *afc.Client) error {
+		var points []int
+		for range costRounds {
+			points = append(points, costs.Points()...)
+		}
+		var told strings.Builder
+		for from := 0; from < len(points); from += costChunk {
+			if progress != nil && from > 0 {
+				progress("timed " + strconv.Itoa(from) + " of " + strconv.Itoa(len(points)) + " steps, in " + strconv.Itoa(costRounds) + " rounds")
+			}
+			chunk := points[from:min(from+costChunk, len(points))]
+			if from > 0 && chunk[0] <= points[from-1] {
+				told.WriteString("next\n")
+			}
+			calls := make([]string, len(chunk))
+			for index, point := range chunk {
+				calls[index] = strconv.Itoa(point)
+			}
+			text, err := c.replayed(ctx, "unsigned long swiptCalls_[] = {"+strings.Join(calls, ",")+"}; "+swiptNumbers("swiptWanted_", request)+"(const char *)swiptReplayCosts(swiptWanted_, swiptCalls_, "+strconv.Itoa(len(calls))+", "+strconv.Itoa(2*passes+64)+")")
+			if err != nil {
+				return err
+			}
+			told.WriteString(text + "\n")
+		}
+		for round := range strings.SplitSeq(told.String(), "next\n") {
+			if err := costs.ReadRound(round); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return costs, nil
 }
 
 // replaying has a capture open in the app's engine while something is done with it.
@@ -265,13 +448,11 @@ func (r *Run) replaying(ctx context.Context, capture *GPUCapture, do func(c *gpu
 	defer files.Close()
 	stop := context.AfterFunc(ctx, func() { files.Close() })
 	defer stop()
-	remote, there := l.remotes[capture.Folder]
-	if !there {
-		if remote, err = l.lend(files, capture.Folder); err != nil {
-			return E.Cause(err, "copy the capture to the device")
-		}
+	remote, err := l.place(files, capture)
+	if err != nil {
+		return E.Cause(err, "copy the capture to the device")
 	}
-	c := &gpuCapture{l: l, adapter: l.current()}
+	c := &gpuCapture{l: l, adapter: l.current(), files: files}
 	running, release, err := c.borrow(ctx)
 	if err != nil {
 		return err
@@ -351,8 +532,18 @@ func (c *gpuCapture) replayed(ctx context.Context, expression string) (string, e
 	if err == nil && !strings.HasPrefix(answer, "text") {
 		err = E.New("LLDB answered ", answer)
 	}
-	return strings.TrimSpace(strings.TrimPrefix(answer, "text")), err
+	answer = strings.TrimSpace(strings.TrimPrefix(answer, "text"))
+	if _, why, lost := strings.Cut(answer, errGPULost.Error()+": "); lost {
+		// The engine is started anew for the next one.
+		c.l.replay.folder = ""
+		return "", E.Extend(errGPULost, why)
+	}
+	return answer, err
 }
+
+// errGPULost is what replay.mm says when the GPU gave its work up. Whatever the engine answers then
+// is from before.
+var errGPULost = E.New("the GPU gave the work up")
 
 // replay calls one that tells only what went wrong.
 func (c *gpuCapture) replay(ctx context.Context, expression string) error {
@@ -363,8 +554,49 @@ func (c *gpuCapture) replay(ctx context.Context, expression string) error {
 	return err
 }
 
-// lend copies a capture into the app's folder.
-func (l *LLDB) lend(files *afc.Client, folder string) (remote string, err error) {
+const (
+	// movedBy is how much higher the addresses of a capture are put than the app has them, times
+	// how many were before it: far above what the app itself takes of the GPU's memory.
+	movedBy = 64 << 30
+	// movedMost is how many follow before the first place is taken again.
+	movedMost = 24
+)
+
+// place has a capture in the app's folder, with its addresses where the GPU has room.
+func (l *LLDB) place(files *afc.Client, capture *GPUCapture) (remote string, err error) {
+	remote, there := l.remotes[capture.Folder]
+	if there && l.placed {
+		return remote, nil
+	}
+	var other map[string][]byte
+	move, moved := capture.Trace.Moved(movedBy * uint64(l.lent+1))
+	if moved {
+		if other, err = move.Files(); err != nil {
+			return "", err
+		}
+	}
+	if !there {
+		if remote, err = l.lend(files, capture.Folder, other); err != nil {
+			return "", err
+		}
+	}
+	for name, data := range other {
+		if err = files.WriteFile(path.Join(remote, name), data); err != nil {
+			l.forgetCaptures(files)
+			return "", err
+		}
+	}
+	l.placed, l.moved = true, nil
+	if moved {
+		l.moved = move
+		// The engine may keep what it had of the capture before.
+		l.lent = (l.lent + 1) % movedMost
+	}
+	return remote, nil
+}
+
+// lend copies a capture into the app's folder, but for some of its files.
+func (l *LLDB) lend(files *afc.Client, folder string, but map[string][]byte) (remote string, err error) {
 	l.forgetCaptures(files)
 	remote = path.Join("/tmp", "swipt-"+time.Now().Format("150405.000")+captureEnding)
 	if err = files.MakeDirectory(remote); err != nil {
@@ -375,7 +607,7 @@ func (l *LLDB) lend(files *afc.Client, folder string) (remote string, err error)
 		if err != nil {
 			break
 		}
-		if entry.IsDir() {
+		if entry.IsDir() || but[entry.Name()] != nil {
 			continue
 		}
 		var source *os.File
@@ -397,7 +629,7 @@ func (l *LLDB) forgetCaptures(files *afc.Client) {
 	for _, remote := range l.remotes {
 		_ = files.RemoveAll(remote)
 	}
-	l.remotes = nil
+	l.remotes, l.placed = nil, false
 	if l.replay != nil {
 		l.replay.folder = ""
 	}

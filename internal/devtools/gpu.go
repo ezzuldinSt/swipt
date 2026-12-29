@@ -2,6 +2,7 @@ package devtools
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -371,7 +372,7 @@ func (l *LLDB) captureGPU(ctx context.Context, options GPUOptions) (frames int, 
 			return
 		}
 		if now, _ := c.adapter.State(); now.Stop == nil && !now.Ended {
-			_ = c.interrupt(ctx, now)
+			_, _, _ = c.interrupt(ctx, now)
 		}
 		if !c.elsewhere {
 			_ = c.settle(ctx)
@@ -427,7 +428,7 @@ const loopTurn = "__CFRUNLOOP_IS_CALLING_OUT_TO_AN_OBSERVER_CALLBACK_FUNCTION__"
 // gpuCapture is a capture that is being made.
 type gpuCapture struct {
 	l       *LLDB
-	adapter *lldb.Adapter
+	adapter debugAdapter
 	// breakpoints are the ones set for it, by the function they are on.
 	breakpoints map[string]string
 	// elsewhere tells that the app stopped for another reason meanwhile.
@@ -435,6 +436,15 @@ type gpuCapture struct {
 	// begun tells that Metal captures.
 	begun  bool
 	remote string
+	// files is the app's folder, for a replay.
+	files *afc.Client
+}
+
+// debugAdapter is what of an *lldb.Adapter is needed to have the app do things.
+type debugAdapter interface {
+	State() (lldb.State, <-chan struct{})
+	WaitStop(ctx context.Context, before int) lldb.State
+	Request(ctx context.Context, command string, arguments any) (json.RawMessage, error)
 }
 
 // borrow readies the app to be asked things, and tells whether it ran; release leaves it as it
@@ -451,11 +461,21 @@ func (c *gpuCapture) borrow(ctx context.Context) (running bool, release func(), 
 	}
 	running = state.Running || strings.Contains(status, "is running")
 	return running, func() {
+		now, _ := c.adapter.State()
+		if running && now.Stop == nil && !now.Ended {
+			// It may have stopped at a breakpoint of these just now, which is told a moment later.
+			if status, err := c.ask(ctx, "process status"); err == nil && strings.Contains(status, " stopped") {
+				waiting, cancel := context.WithTimeout(context.WithoutCancel(ctx), captureWait)
+				now = c.adapter.WaitStop(waiting, now.Stops)
+				cancel()
+				c.elsewhere = now.Stop != nil && !c.own(now.Stop)
+			}
+		}
 		for _, number := range c.breakpoints {
 			_, _ = c.adapter.Request(context.WithoutCancel(ctx), "evaluate", evaluation("breakpoint delete "+number))
 		}
 		// A stop of the app's own is left to whoever set it.
-		if now, _ := c.adapter.State(); running && now.Stop != nil && !c.elsewhere {
+		if running && now.Stop != nil && !c.elsewhere {
 			_, _ = c.adapter.Request(context.WithoutCancel(ctx), "evaluate", evaluation("continue"))
 		}
 	}, nil
@@ -514,17 +534,21 @@ func (c *gpuCapture) until(ctx context.Context, function string, wait time.Durat
 	if err != nil {
 		return err
 	}
-	switch {
-	case after.Ended:
-		return E.New("the app ended during the capture")
-	case after.Stop == nil:
-		if err := c.interrupt(ctx, after); err != nil {
+	if after.Stop == nil && !after.Ended {
+		var interrupted bool
+		if after, interrupted, err = c.interrupt(ctx, after); err != nil {
 			return err
 		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		return errNoFrame
+		if !after.Ended && (interrupted || halfStep(after.Stop)) {
+			return errNoFrame
+		}
+	}
+	switch {
+	case after.Ended:
+		return E.New("the app ended during the capture")
 	case !strings.Contains(stopText(after.Stop), "breakpoint "+number+"."):
 		c.elsewhere = true
 		return E.New("the app stopped before the capture was made: ", stopText(after.Stop))
@@ -558,17 +582,37 @@ func runsAlready(err error) bool {
 // told as the step it was, such as "step over".
 func halfStep(stop *lldb.Stop) bool { return stop.Reason == "step" && stop.Description == "trace" }
 
-func (c *gpuCapture) interrupt(ctx context.Context, state lldb.State) error {
-	if _, err := c.ask(ctx, "process interrupt"); err != nil {
-		return err
+// own tells a stop that this caused: at a breakpoint of its, or in the middle of a step of LLDB's.
+func (c *gpuCapture) own(stop *lldb.Stop) bool {
+	for _, number := range c.breakpoints {
+		if strings.Contains(stopText(stop), "breakpoint "+number+".") {
+			return true
+		}
+	}
+	return halfStep(stop)
+}
+
+// interrupt stops the app. It answers false when the app had stopped by itself in that moment, as at
+// the breakpoint that was waited for: LLDB refuses to interrupt then, and tells of the stop a moment
+// later. Taken for a failure, that left the app stopped for good.
+func (c *gpuCapture) interrupt(ctx context.Context, state lldb.State) (after lldb.State, interrupted bool, err error) {
+	interrupted = true
+	if _, err = c.ask(ctx, "process interrupt"); err != nil {
+		if !stoppedAlready(err) {
+			return state, false, err
+		}
+		interrupted = false
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), captureWait)
 	defer cancel()
-	if state = c.adapter.WaitStop(ctx, state.Stops); state.Stop == nil {
-		return E.New("the app does not stop")
+	if after = c.adapter.WaitStop(ctx, state.Stops); after.Stop == nil && !after.Ended {
+		return after, interrupted, E.New("the app does not stop")
 	}
-	return nil
+	return after, interrupted, nil
 }
+
+// stoppedAlready tells whether LLDB refused to interrupt the app because it does not run.
+func stoppedAlready(err error) bool { return strings.Contains(err.Error(), "Process is not running") }
 
 // pass lets the app go on for a time.
 func (c *gpuCapture) pass(ctx context.Context, length time.Duration) error {
@@ -588,17 +632,20 @@ func (c *gpuCapture) pass(ctx context.Context, length time.Duration) error {
 	if err != nil {
 		return err
 	}
-	if after.Ended {
-		return E.New("the app ended during the capture")
-	}
-	if after.Stop == nil {
-		if err := c.interrupt(ctx, after); err != nil {
+	if after.Stop == nil && !after.Ended {
+		var interrupted bool
+		if after, interrupted, err = c.interrupt(ctx, after); err != nil {
 			return err
 		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		return c.settle(ctx)
+		if !after.Ended && (interrupted || halfStep(after.Stop)) {
+			return c.settle(ctx)
+		}
+	}
+	if after.Ended {
+		return E.New("the app ended during the capture")
 	}
 	c.elsewhere = true
 	return nil

@@ -45,8 +45,10 @@ type Value struct {
 	Number float64
 	Text   string
 	Items  []Value
-	// Object is the object of KindObject, if the capture tells of it.
+	// Object is the object of KindObject, if the capture tells of it. Metal 4 has numbers that
+	// stand for one, the addresses of buffers among them: then Offset is how far into it.
 	Object *Object
+	Offset uint64
 }
 
 // Call is one call the app made.
@@ -118,14 +120,17 @@ func readCalls(data []byte) ([]*Call, error) {
 	return calls, nil
 }
 
-func readCall(record []byte) *Call {
+func readCall(record []byte) *Call { return readRecord(record, nil) }
+
+// readRecord does it, and keeps where in the record its numbers of eight bytes are.
+func readRecord(record []byte, wide *[]int) *Call {
 	number := binary.LittleEndian.Uint32(record[4:])
 	flags := binary.LittleEndian.Uint32(record[0x20:])
 	call := &Call{Function: functions()[number]}
 	if call.Function == "" {
 		call.Function = "call 0x" + strconv.FormatUint(uint64(number), 16)
 	}
-	r := &recordReader{data: record, at: recordHead}
+	r := &recordReader{data: record, at: recordHead, wide: wide}
 	values := r.values(r.text())
 	r.align(4)
 	if len(values) > 0 && !r.failed && values[0].Kind == KindObject {
@@ -161,6 +166,7 @@ type recordReader struct {
 	data   []byte
 	at     int
 	failed bool
+	wide   *[]int
 }
 
 func (r *recordReader) align(to int) { r.at = (r.at + to - 1) / to * to }
@@ -250,8 +256,20 @@ func (r *recordReader) values(signature string) []Value {
 }
 
 func (r *recordReader) value(kind string) Value {
+	long := func() uint64 {
+		bits := r.number(8)
+		if r.wide != nil && !r.failed {
+			*r.wide = append(*r.wide, r.at-8)
+		}
+		return bits
+	}
 	integer := func(size int) Value {
-		bits := r.number(size)
+		bits := uint64(0)
+		if size == 8 {
+			bits = long()
+		} else {
+			bits = r.number(size)
+		}
 		shift := 64 - 8*size
 		return Value{Kind: KindInteger, Bits: uint64(int64(bits<<shift) >> shift)}
 	}
@@ -259,7 +277,7 @@ func (r *recordReader) value(kind string) Value {
 	case "C", "p", "t":
 		return Value{Kind: KindObject, Bits: r.number(8)}
 	case "ul", "uw", "uq":
-		return Value{Kind: KindNatural, Bits: r.number(8)}
+		return Value{Kind: KindNatural, Bits: long()}
 	case "ui":
 		return Value{Kind: KindNatural, Bits: r.number(4)}
 	case "us":
@@ -283,6 +301,11 @@ func (r *recordReader) value(kind string) Value {
 	case "S":
 		return Value{Kind: KindText, Text: r.text()}
 	case "U":
+		// One that is nil is -1, in as many bytes as an address has.
+		if r.at+8 <= len(r.data) && bytes.Equal(r.data[r.at:r.at+8], []byte{0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0}) {
+			r.at += 8
+			return Value{Kind: KindContents}
+		}
 		return Value{Kind: KindContents, Text: r.text()}
 	}
 	r.failed = true
@@ -305,32 +328,46 @@ const (
 
 // readIndex answers what index names.
 func readIndex(data []byte) (map[string]stored, error) {
+	result := make(map[string]stored)
+	return result, eachStored(data, func(name string, entry []byte) error {
+		result[name] = storedAt(entry)
+		return nil
+	})
+}
+
+// storedAt reads an entry of index.
+func storedAt(entry []byte) stored {
+	return stored{
+		size: binary.LittleEndian.Uint32(entry), compressed: binary.LittleEndian.Uint32(entry[4:]),
+		offset: binary.LittleEndian.Uint64(entry[8:]), inStore: binary.LittleEndian.Uint32(entry[16:]) == entryInStore,
+	}
+}
+
+// eachStored goes through what index names, with the entry of each.
+func eachStored(data []byte, do func(name string, entry []byte) error) error {
 	bad := E.New("the capture's index is damaged")
 	if len(data) < indexHead || string(data[:4]) != indexMagic {
-		return nil, bad
+		return bad
 	}
 	buckets, count := uint64(binary.LittleEndian.Uint32(data[8:])), uint64(binary.LittleEndian.Uint32(data[12:]))
 	entries := indexHead + buckets*indexBucket
 	lengths := entries + count*indexEntry
 	names := lengths + count*2
 	if names > uint64(len(data)) {
-		return nil, bad
+		return bad
 	}
-	result := make(map[string]stored, count)
 	for index := range count {
-		entry := data[entries+index*indexEntry:]
 		length := uint64(binary.LittleEndian.Uint16(data[lengths+index*2:]))
 		if length > uint64(len(data))-names {
-			return nil, bad
+			return bad
 		}
 		name := strings.TrimRight(string(data[names:names+length]), "\x00")
 		names += length
-		result[name] = stored{
-			size: binary.LittleEndian.Uint32(entry), compressed: binary.LittleEndian.Uint32(entry[4:]),
-			offset: binary.LittleEndian.Uint64(entry[8:]), inStore: binary.LittleEndian.Uint32(entry[16:]) == entryInStore,
+		if err := do(name, data[entries+index*indexEntry:][:indexEntry]); err != nil {
+			return err
 		}
 	}
-	return result, nil
+	return nil
 }
 
 // readWhole reads a file of the capture that should not be larger than it can be.

@@ -35,7 +35,7 @@ func adapterName() string {
 // repaired are the versions of Swift whose LLDB for Windows repairs.py knows. Another one shows
 // an app's own classes as what they are declared as, so a newer one beside is not taken for it:
 // TestRepairs tells whether a version can be added.
-var repaired = []string{"6.4.2"}
+var repaired = []string{"6.4.2", "6.4.4"}
 
 // repairOrder puts the versions first that are known, where that matters.
 func repairOrder(path string) int {

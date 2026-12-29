@@ -24,8 +24,14 @@
   button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
   input[type=text] { height: 26px; box-sizing: border-box; padding: 0 8px; font: inherit; color: var(--fg); background: var(--field); border: 1px solid var(--edge); border-radius: 8px; min-width: 0; }
   #title { color: var(--muted); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
-  main { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(280px, 1.5fr) minmax(260px, 1.2fr) minmax(240px, 1fr); }
-  #replayed { flex: none; max-height: 60%; overflow: auto; }
+  main { position: relative; flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(280px, 1.5fr) minmax(260px, 1.2fr) minmax(240px, 1fr); }
+  #replayed { flex: none; max-height: 60%; overflow: auto; position: relative; }
+  #replayed .picture { cursor: crosshair; }
+  .spot { position: absolute; width: 11px; height: 11px; margin: -7px 0 0 -7px; border: 1.5px solid #fff; border-radius: 50%; box-shadow: 0 0 0 1px #000; pointer-events: none; }
+  .row .color { display: inline-block; width: 12px; height: 12px; margin-right: 6px; border-radius: 3px; border: 1px solid var(--edge); vertical-align: -2px; }
+  .row .debug { float: right; margin-left: 8px; padding: 0 8px; border: 1px solid var(--edge); border-radius: 6px; background: var(--panel); }
+  .row .debug:hover { color: var(--accent); border-color: var(--accent); }
+  .row .values { display: block; color: var(--muted); font-variant-numeric: tabular-nums; }
   #replayed:not(:empty) { border-bottom: 1px solid var(--edge); }
   section { min-width: 0; min-height: 0; display: flex; flex-direction: column; border-left: 1px solid var(--edge); }
   section:first-child { border-left: none; }
@@ -44,6 +50,36 @@
   .source .row { font: 11px ui-monospace, "Cascadia Mono", Consolas, Menlo, monospace; white-space: pre-wrap; padding-top: 0; padding-bottom: 0; }
   .picture { display: block; margin: 4px 10px 10px; max-width: calc(100% - 20px); min-width: 96px; image-rendering: pixelated; border: 1px solid var(--edge); border-radius: 8px;
     background: repeating-conic-gradient(var(--edge) 0% 25%, transparent 0% 50%) 0 0 / 16px 16px; }
+  .share { display: block; height: 4px; margin: 3px 0 2px; border-radius: 2px; background: var(--accent); min-width: 1px; }
+  .over { position: absolute; inset: 0; z-index: 2; display: flex; flex-direction: column; background: var(--bg); }
+  .over[hidden] { display: none; }
+  .over .head { padding: 8px 14px; border-bottom: 1px solid var(--edge); }
+  .stage { position: relative; min-height: 0; overflow: hidden; background: #181818; }
+  .stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; cursor: grab; touch-action: none; }
+  .stage img { position: absolute; inset: 12px; width: calc(100% - 24px); height: calc(100% - 24px); object-fit: contain; image-rendering: pixelated; }
+  .stage .legend { position: absolute; left: 12px; bottom: 10px; color: #aaa; pointer-events: none; }
+  .fates { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 12px; border-bottom: 1px solid var(--edge); }
+  .over .bar { align-items: center; flex-wrap: wrap; }
+  .over .bar input { flex: none; width: 64px; }
+  .over .bar label { color: var(--muted); display: flex; align-items: center; gap: 5px; }
+  .over .what { font-weight: 600; margin-right: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 40px; }
+  .over .space { flex: 1; }
+  .over .count { color: var(--muted); font-variant-numeric: tabular-nums; min-width: 110px; text-align: center; }
+  .halves { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(260px, 340px); }
+  .code { overflow: auto; font: 12px/1.55 ui-monospace, "Cascadia Mono", Consolas, Menlo, monospace; padding: 6px 0; }
+  .code div { display: grid; grid-template-columns: 68px minmax(0, 1fr); white-space: pre; padding-right: 12px; }
+  .code i { width: 58px; box-sizing: border-box; text-align: right; padding-right: 10px; font-style: normal; color: var(--muted); user-select: none; }
+  .code i::after { content: " "; display: inline-block; width: 12px; }
+  .code .ran i::after { content: "•"; color: var(--accent); }
+  .code .now { background: color-mix(in srgb, var(--accent) 20%, transparent); }
+  .code b { grid-column: 2; padding-left: 16px; font-weight: 400; font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--accent); }
+  .code .idle { opacity: 0.55; }
+  @media (max-width: 860px) { .halves { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 3fr) minmax(0, 2fr); } .halves .pane { border-left: none; border-top: 1px solid var(--edge); } }
+  #edit { flex: 1; border: none; border-radius: 0; resize: none; padding: 8px 12px; tab-size: 4; font: 12px/1.55 ui-monospace, "Cascadia Mono", Consolas, Menlo, monospace; color: var(--fg); background: var(--field); outline: none; }
+  .pane { overflow: auto; border-left: 1px solid var(--edge); }
+  .pane .row { font: 12px/1.5 ui-monospace, "Cascadia Mono", Consolas, Menlo, monospace; }
+  .pane .row.set { background: color-mix(in srgb, var(--accent) 16%, transparent); }
+  .pane .row em { font-style: normal; color: var(--muted); }
   .hint { color: var(--muted); padding: 10px; }
   .row .time { float: right; margin-left: 8px; font-weight: 400; color: var(--muted); font-variant-numeric: tabular-nums; }
   #timeline { flex: none; padding: 8px 10px; border-bottom: 1px solid var(--edge); max-height: 180px; overflow: auto; }
@@ -83,8 +119,17 @@
     </div>
     <div class="list" id="tree"></div>
   </section>
-  <section><div class="bar"><button id="before" title="Replay the capture on the device up to the chosen call, without it" disabled>Before this call</button><button id="after" title="Replay the capture on the device through the chosen call" disabled>After this call</button></div><div id="replayed"></div><h2>Call</h2><div class="list" id="call"><div class="hint">Choose a call to see how it is set up and what led to it.</div></div></section>
+  <section><div class="bar"><button id="before" title="Replay the capture on the device up to the chosen call, without it" disabled>Before this call</button><button id="after" title="Replay the capture on the device through the chosen call" disabled>After this call</button><button id="costs" title="Replay the capture on the device and measure how long the GPU takes for each call of the chosen call's pass" disabled>Time its pass</button><button id="debug" title="Run the shader of the chosen call once more on the device, for one pixel, vertex or thread, and see all it does" disabled>Debug its shader</button><button id="shape" title="Have the chosen draw call make its vertices once more on the device, and see where it puts each and which triangles get to pixels" disabled>Its geometry</button></div><div id="replayed"></div><h2>Call</h2><div class="list" id="call"><div class="hint">Choose a call to see how it is set up and what led to it.</div></div></section>
   <section><h2>Object</h2><div class="list" id="object"><div class="hint">Choose a texture, a buffer or a pipeline.</div></div></section>
+  <div id="geometry" class="over" hidden>
+    <div class="bar"><button id="outside">Back</button><span class="what" id="whose"></span><button id="flat" class="on" title="What the call draws into, with the lines of its triangles over it">On the target</button><button id="deep" title="Turn it with the mouse, and come closer with the wheel">In space</button><span class="space"></span><button id="debug1" title="Follow the function that makes the first vertex of the chosen one" disabled>Debug its vertex function</button></div>
+    <div class="head" id="verdict"></div>
+    <div class="halves"><div class="stage" id="stage"><img id="target" alt="What the call draws into, with its triangles' lines"><canvas id="space" hidden></canvas><div class="legend" id="legend" hidden></div></div><div class="pane"><div class="fates" id="fates"></div><div id="parts"></div></div></div>
+  </div>
+  <div id="shader" class="over" hidden>
+    <div class="bar"><button id="leave">Back</button><span class="what" id="which"></span><span id="stages"></span><label id="place"></label><button id="follow">Run</button><button id="editing">Edit</button><button id="redraw" title="Show what the call draws with the changed source" hidden>Draw with it</button><span class="space"></span><select id="runs" title="The call ran the shader more than once here" hidden></select><button id="first" title="To the first step">⏮</button><button id="back1" title="One step back (left arrow)">◀</button><span class="count" id="count"></span><button id="next1" title="One step on (right arrow)">▶</button><button id="last" title="To the last step">⏭</button></div>
+    <div class="halves"><div class="code" id="code"></div><textarea id="edit" spellcheck="false" hidden></textarea><div class="pane" id="state"></div></div>
+  </div>
 </main>
 <div id="note"></div>
 <script>
@@ -93,12 +138,12 @@
   const run = new URLSearchParams(location.search).get("run") || "";
   const query = "token=" + encodeURIComponent(token) + "&run=" + encodeURIComponent(run);
   const element = (id) => document.getElementById(id);
-  let capture = "", lines = [], objects = [], all = false, ofObjects = false, call = -1, object = "", times = [], busy = false;
+  let capture = "", lines = [], objects = [], all = false, ofObjects = false, call = -1, object = "", times = [], costs = [], busy = false;
 
   const say = (text, isError) => { element("note").textContent = text || ""; element("note").classList.toggle("error", !!isError); };
   const make = (tag, className, text) => { const it = document.createElement(tag); if (className) it.className = className; if (text !== undefined) it.textContent = text; return it; };
-  const ask = async (name, more, method) => {
-    const response = await fetch(base + name + "?" + query + "&capture=" + encodeURIComponent(capture) + (more || ""), { method: method || "GET" });
+  const ask = async (name, more, method, body) => {
+    const response = await fetch(base + name + "?" + query + "&capture=" + encodeURIComponent(capture) + (more || ""), { method: method || "GET", body });
     if (!response.ok) throw new Error(await response.text());
     const answer = await response.json();
     if (answer.error) throw new Error(answer.error);
@@ -116,6 +161,8 @@
     if (line.object) it.dataset.object = line.object;
     const time = line.pass !== undefined && times.find((each) => each.pass === line.pass);
     if (time) it.prepend(make("span", "time", time.text));
+    const cost = line.call !== undefined && !line.object && costs.find((each) => each.call === line.call);
+    if (cost) it.prepend(make("span", "time", cost.words));
     if (line.pass !== undefined) it.dataset.pass = line.pass;
     if (leads) it.onclick = () => {
       if (line.call !== undefined && !(line.object && it.closest("#call"))) chooseCall(line.call);
@@ -192,7 +239,7 @@
     element("timeline").hidden = !parts.length;
   };
   const ready = () => {
-    for (const each of ["before", "after"]) element(each).disabled = busy || call < 0;
+    for (const each of ["before", "after", "costs", "debug", "shape"]) element(each).disabled = busy || call < 0;
     element("times").disabled = busy;
     element("times").hidden = !capture;
   };
@@ -215,9 +262,336 @@
       const picture = make("img", "picture");
       picture.alt = one.text;
       picture.src = "data:image/png;base64," + one.picture;
+      if (one.width) {
+        picture.title = "Click a pixel to see which calls changed it";
+        picture.onclick = (event) => follow(picture, one, asked, event);
+      }
       parts.push(picture);
     }
+    parts.push(make("div", "history"));
     element("replayed").replaceChildren(...parts);
+  });
+  // What became of a pixel of a replayed picture, through all of the capture.
+  const follow = (picture, one, asked, event) => {
+    const frame = picture.getBoundingClientRect(), edge = picture.clientLeft;
+    const part = (at, from, long, size) => Math.min(size - 1, Math.max(0, Math.floor((at - from - edge) / long * size)));
+    const x = part(event.clientX, frame.left, picture.clientWidth, one.width), y = part(event.clientY, frame.top, picture.clientHeight, one.height);
+    return working("Following the pixel " + x + ", " + y + " through the capture on the device…", async () => {
+      for (const spot of document.querySelectorAll(".spot")) spot.remove();
+      const spot = make("div", "spot");
+      spot.style.left = picture.offsetLeft + edge + (x + 0.5) / one.width * picture.clientWidth + "px";
+      spot.style.top = picture.offsetTop + edge + (y + 0.5) / one.height * picture.clientHeight + "px";
+      element("replayed").append(spot);
+      const answer = await ask("pixel", "&index=" + asked + "&target=" + one.target + "&x=" + x + "&y=" + y, "POST");
+      const history = element("replayed").querySelector(".history");
+      history.replaceChildren(make("h2", "", "Pixel " + x + ", " + y), make("div", "row quiet", answer.head), ...(answer.pixels || []).map((line) => {
+        const it = row(line), color = make("span", "color");
+        if (line.call !== undefined && /^#\d+ (draw|dispatch)/.test(line.text)) {
+          const debug = make("span", "debug", "Debug");
+          debug.title = "Follow the shader at this pixel";
+          debug.onclick = (event) => { event.stopPropagation(); const kernel = /^#\d+ dispatch/.test(line.text); openShader(line.call, "", [x, y, 0], !kernel); };
+          it.prepend(debug);
+        }
+        color.style.background = line.pixel.color;
+        it.prepend(color);
+        it.append(make("span", "values", line.pixel.text + "  " + line.pixel.color));
+        return it;
+      }));
+      history.scrollIntoView({ block: "nearest" });
+    });
+  };
+  // The shader's debugger: the source with what each line set, and the variables at a step.
+  let shader = null, run1 = 1, at = 0, shaderCall = -1, spots = {};
+  const stepsNow = () => (shader && shader.steps || []).filter((step) => step.run === run1);
+  // The variables of each function that is being gone through at a step. A part that is set, as in
+  // color.x, changes the whole too.
+  const stateAt = (steps, index) => {
+    const frames = [];
+    let changed = new Set();
+    for (const step of steps.slice(0, index + 1)) {
+      while (frames.length > step.depth + (step.enters ? 0 : 1)) frames.pop();
+      if (step.enters || !frames.length) frames.push({ name: step.function, values: new Map() });
+      const frame = frames[frames.length - 1];
+      frame.line = step.line;
+      changed = new Set();
+      for (const value of step.values || []) {
+        if (value.name === "return" || value.name.startsWith("return.")) { frame.values.set(value.name, value.text); changed.add(value.name); continue; }
+        const part = value.name.match(/^(.*?)\.([xyzwrgba]{1,4})$/), whole = part && frame.values.get(part[1]);
+        if (whole !== undefined && whole !== null) {
+          const words = whole.split(" "), given = value.text.split(" ");
+          [...part[2]].forEach((letter, place) => { words["xyzwrgba".indexOf(letter) % 4] = given[place]; });
+          frame.values.set(part[1], words.join(" ")); changed.add(part[1]);
+          continue;
+        }
+        frame.values.set(value.name, value.text); changed.add(value.name);
+      }
+    }
+    return { frames, changed };
+  };
+  const showStep = () => {
+    const steps = stepsNow(), state = element("state");
+    at = Math.min(Math.max(at, 0), Math.max(steps.length - 1, 0));
+    const step = steps[at];
+    element("count").textContent = steps.length ? "step " + (at + 1) + " of " + steps.length : "";
+    for (const each of ["first", "back1"]) element(each).disabled = !steps.length || at === 0;
+    for (const each of ["next1", "last"]) element(each).disabled = !steps.length || at === steps.length - 1;
+    for (const it of document.querySelectorAll("#code .now")) it.classList.remove("now");
+    if (!step) return;
+    const line = element("code").children[step.line - 1];
+    if (line) { line.classList.add("now"); line.scrollIntoView({ block: "nearest" }); }
+    const { frames, changed } = stateAt(steps, at);
+    const parts = shader.about ? [make("div", "row quiet", shader.about[0].toUpperCase() + shader.about.slice(1) + ".")] : [];
+    frames.reverse().forEach((frame, index) => {
+      parts.push(make("h2", "", frame.name + (index ? ", line " + frame.line : "")));
+      if (!frame.values.size) parts.push(make("div", "row quiet", "no values yet"));
+      for (const [name, text] of frame.values) {
+        const it = make("div", "row" + (!index && changed.has(name) ? " set" : ""), name + " ");
+        it.append(make("em", "", text));
+        parts.push(it);
+      }
+    });
+    state.replaceChildren(...parts);
+  };
+  const showCode = () => {
+    const values = new Map(), ran = new Set();
+    for (const step of stepsNow()) {
+      ran.add(step.line);
+      for (const value of step.values || []) {
+        if (!values.has(step.line)) values.set(step.line, new Map());
+        const names = values.get(step.line);
+        if (!names.has(value.name)) names.set(value.name, []);
+        names.get(value.name).push(value.text);
+      }
+    }
+    const told = (texts) => texts.length <= 3 ? texts.join(" → ") : texts[0] + " → … → " + texts[texts.length - 1] + " (" + texts.length + "×)";
+    element("code").replaceChildren(...(shader.source || []).map((text, index) => {
+      const number = index + 1, it = make("div", ran.has(number) ? "ran" : ran.size ? "idle" : "");
+      it.append(make("i", "", number), make("span", "", text.replaceAll("\t", "    ") || " "));
+      const names = values.get(number);
+      if (names) it.append(make("b", "", [...names].map(([name, texts]) => name + " = " + told(texts)).join("   ").slice(0, 700)));
+      it.onclick = () => { const found = stepsNow().findIndex((step) => step.line === number); if (found >= 0) { at = found; showStep(); } };
+      return it;
+    }));
+    const runs = element("runs");
+    runs.hidden = !(shader.runs > 1);
+    runs.replaceChildren(...Array.from({ length: shader.runs || 0 }, (_, index) => { const it = make("option", "", "run " + (index + 1 + (shader.earlier || 0)) + " of " + (shader.runs + (shader.earlier || 0))); it.value = index + 1; return it; }));
+    runs.value = run1;
+    if (!stepsNow().length) element("state").replaceChildren(make("div", "hint", shader.runs === 0 && shader.asked ? "The shader did not run there: the call does not cover it, or something nearer hides it." : "Press Run to follow the shader on the device's GPU."));
+    showStep();
+  };
+  const placeOf = () => [...element("place").querySelectorAll("input")].map((it) => Number(it.value) || 0);
+  const showPlace = (given) => {
+    element("place").replaceChildren({ fragment: "pixel", vertex: "vertex" }[shader.stage] || "thread", ...shader.takes.flatMap((name, index) => {
+      const it = make("input");
+      it.type = "number"; it.min = 0; it.value = given[index] || 0; it.title = name; it.setAttribute("aria-label", name);
+      it.onkeydown = (event) => { event.stopPropagation(); if (event.key === "Enter") follow1(); };
+      return index === 3 ? ["of object", it] : [it];
+    }));
+  };
+  const edited = () => element("edit").hidden && !shader.changed ? "" : element("edit").value;
+  const openShader = async (index, stage, given, runs) => {
+    try {
+      const answer = await ask("source", "&index=" + index + "&stage=" + stage);
+      shader = answer.shader; shaderCall = index; run1 = 1; at = 0;
+    } catch (error) { failed(error); return; }
+    say("");
+    element("which").textContent = shader.function + " of #" + index;
+    element("stages").replaceChildren(...(shader.stages.length > 1 ? shader.stages : []).map((name) => {
+      const it = make("button", name === shader.stage ? "on" : "", name);
+      it.onclick = () => openShader(index, name, name === "fragment" ? spots.pixel || [0, 0] : [], false);
+      return it;
+    }));
+    if (shader.stage === "fragment") spots.pixel = given;
+    showPlace(given);
+    element("edit").value = shader.source.join("\n"); element("edit").hidden = true; element("code").hidden = false; element("editing").classList.remove("on"); element("redraw").hidden = true;
+    element("shader").hidden = false;
+    showCode();
+    if (runs) follow1();
+  };
+  const follow1 = () => working("Running the shader once more on the device… The first time takes longest.", async () => {
+    const given = placeOf(), changed = edited();
+    if (shader.stage === "fragment") spots.pixel = given;
+    const answer = await ask("shader", "&index=" + shaderCall + "&stage=" + shader.stage + "&at=" + given.join(","), "POST", changed);
+    shader = Object.assign(answer.shader, { asked: true, changed: !!changed, stages: shader.stages, takes: shader.takes });
+    run1 = Math.max(shader.runs, 1); at = 0;
+    element("edit").hidden = true; element("code").hidden = false; element("editing").classList.remove("on");
+    showCode();
+  });
+  element("leave").onclick = () => { element("shader").hidden = true; };
+  element("follow").onclick = follow1;
+  element("editing").onclick = () => {
+    const editing = element("editing").classList.toggle("on");
+    element("edit").hidden = !editing; element("code").hidden = editing; element("redraw").hidden = !editing && !shader.changed;
+    if (editing) element("edit").focus(); else if (element("edit").value !== shader.source.join("\n")) { shader = Object.assign({}, shader, { source: element("edit").value.split("\n"), steps: [], runs: 0, asked: false, changed: true }); element("redraw").hidden = false; showCode(); }
+  };
+  element("edit").onkeydown = (event) => { event.stopPropagation(); if (event.key === "Tab") { event.preventDefault(); document.execCommand("insertText", false, "  "); } };
+  element("redraw").onclick = () => working("Drawing with the changed shader on the device…", async () => {
+    const answer = await ask("draw", "&index=" + shaderCall + "&stage=" + shader.stage, "POST", element("edit").value);
+    element("state").replaceChildren(make("h2", "", "With the changed source"), ...(answer.replayed || []).flatMap((one) => {
+      const text = make("div", "row", one.text);
+      if (!one.picture) return [text];
+      const picture = make("img", "picture");
+      picture.alt = one.text; picture.src = "data:image/png;base64," + one.picture;
+      return [text, picture];
+    }));
+  });
+  element("runs").onchange = () => { run1 = Number(element("runs").value); at = 0; showCode(); };
+  element("first").onclick = () => { at = 0; showStep(); };
+  element("back1").onclick = () => { at--; showStep(); };
+  element("next1").onclick = () => { at++; showStep(); };
+  element("last").onclick = () => { at = stepsNow().length - 1; showStep(); };
+  element("debug").onclick = () => { const line = lines.find((each) => each.call === call); openShader(call, "", line && /dispatch/.test(line.text) ? [0, 0, 0] : spots.pixel || [0, 0], false); };
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && element("shader").hidden) element("geometry").hidden = true;
+    if (element("shader").hidden || /^(INPUT|TEXTAREA|SELECT)$/.test(event.target.tagName)) return;
+    if (event.key === "ArrowRight") { at++; showStep(); } else if (event.key === "ArrowLeft") { at--; showStep(); } else if (event.key === "Escape") element("shader").hidden = true; else return;
+    event.preventDefault();
+  });
+  // The geometry of a draw call: the target with its lines, or all of it in space, and the
+  // points, lines or triangles with what becomes of them.
+  let shape = null, chosen = -1, fate = null, turned = [0.5, -0.35], closer = 1, moved = null;
+  const noun = () => ["", "point", "line", "triangle"][shape.size];
+  const colors = { "": "#4da3ff", "turned away": "#8a8a8a", "outside of the view": "#ff6b5e", "behind the camera": "#ff6b5e", "without an area": "#d9b44a" };
+  const colorOf = (primitive) => colors[primitive.fate || ""] || "#d9b44a";
+  const paintSpace = () => {
+    const canvas = element("space"), frame = canvas.getBoundingClientRect(), scale = devicePixelRatio || 1;
+    if (!shape || canvas.hidden || !frame.width) return;
+    canvas.width = frame.width * scale; canvas.height = frame.height * scale;
+    const context = canvas.getContext("2d"), { middle, reach, deep } = shape.space;
+    const [side, up] = turned, cosine = Math.cos(side), sine = Math.sin(side), high = Math.cos(up), low = Math.sin(up);
+    const size = Math.min(canvas.width, canvas.height) * 0.42 * closer / reach;
+    // The camera looks along the depth, which goes away from the viewer.
+    const point = (place) => {
+      const x = place[0] - middle[0], y = place[1] - middle[1], z = (deep ? place[3] : place[2]) - middle[2];
+      const across = x * cosine + z * sine, far = z * cosine - x * sine;
+      return [canvas.width / 2 + across * size, canvas.height / 2 - (y * high - far * low) * size];
+    };
+    const line = (places, closed) => { places.forEach((place, index) => { const [x, y] = point(place); if (index) context.lineTo(x, y); else context.moveTo(x, y); }); if (closed) context.closePath(); };
+    context.lineWidth = scale; context.strokeStyle = "#ffffff30";
+    context.beginPath();
+    const corners = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
+    if (deep) {
+      const far = shape.space.far;
+      for (const [x, y] of corners) line([[0, 0, 0, 0], [x * far, y * far, 0, far]]);
+      line(corners.map(([x, y]) => [x * far, y * far, 0, far]), true);
+    } else {
+      for (const z of [0, 1]) line(corners.map(([x, y]) => [x, y, z, 1]), true);
+      for (const [x, y] of corners) line([[x, y, 0, 1], [x, y, 1, 1]]);
+    }
+    context.stroke();
+    const draw = (primitive, strong) => {
+      const places = primitive.vertices.map((vertex) => vertex < 0 ? null : shape.vertices[vertex].place);
+      if (places.some((place) => !place)) return;
+      context.beginPath();
+      if (places.length === 1) { const [x, y] = point(places[0]); context.arc(x, y, (strong ? 5 : 3) * scale, 0, 7); context.fillStyle = strong ? "#ff9500" : colorOf(primitive); context.fill(); return; }
+      line(places, places.length === 3);
+      if (strong) { context.fillStyle = "#ff950055"; context.fill(); }
+      context.lineWidth = (strong ? 2.5 : 1) * scale; context.strokeStyle = strong ? "#ff9500" : colorOf(primitive); context.stroke();
+    };
+    context.globalAlpha = shape.primitives.length > 3000 ? 0.45 : 0.9;
+    shape.primitives.forEach((primitive) => { if (fate === null || (primitive.fate || "") === fate) draw(primitive, false); });
+    context.globalAlpha = 1;
+    if (chosen >= 0) draw(shape.primitives[chosen], true);
+  };
+  const showParts = () => {
+    const parts = [], most = 400;
+    let shown = 0, left = 0;
+    shape.primitives.forEach((primitive, index) => {
+      if (fate !== null && (primitive.fate || "") !== fate) return;
+      if (shown >= most && index !== chosen) { left++; return; }
+      shown++;
+      const it = make("div", "row" + (index === chosen ? " set" : ""), noun() + " " + index + " ");
+      it.append(make("em", "", primitive.fate || "drawn"));
+      it.onclick = () => { chosen = chosen === index ? -1 : index; showParts(); paintSpace(); };
+      parts.push(it);
+      if (index !== chosen) return;
+      (primitive.values || []).forEach((value, field) => {
+        const row = make("div", "row", (shape.each[field].name || shape.each[field].role) + " ");
+        row.append(make("em", "", value));
+        parts.push(row);
+      });
+      const several = shape.vertices.some((vertex) => vertex.instance > 0);
+      for (const place of primitive.vertices) {
+        const vertex = shape.vertices[place];
+        parts.push(make("h2", "", vertex ? "vertex " + vertex.number + (vertex.of ? " of " + vertex.of : "") + (several ? " of instance " + vertex.instance : "") : "a vertex that is not told"));
+        (vertex ? vertex.values : []).forEach((value, field) => {
+          const row = make("div", "row", (shape.fields[field].name || shape.fields[field].role) + " ");
+          row.append(make("em", "", value));
+          parts.push(row);
+        });
+      }
+    });
+    const more = left + (fate === null ? shape.all - shape.primitives.length : 0);
+    if (more) parts.push(make("div", "hint", more + " more"));
+    element("parts").replaceChildren(...parts);
+    element("debug1").disabled = busy || chosen < 0 || shape.primitives[chosen].vertices[0] < 0;
+  };
+  const showFates = () => {
+    const counts = new Map();
+    for (const primitive of shape.primitives) counts.set(primitive.fate || "", (counts.get(primitive.fate || "") || 0) + 1);
+    element("fates").replaceChildren(...[[null, shape.primitives.length], ...counts].map(([name, count]) => {
+      const it = make("button", name === fate ? "on" : "", (name === null ? "all" : name || "drawn") + " " + count);
+      it.onclick = () => { fate = name; chosen = -1; showFates(); showParts(); paintSpace(); };
+      return it;
+    }));
+  };
+  const showStage = (space) => {
+    element("space").hidden = element("legend").hidden = !space; element("target").hidden = space;
+    element("deep").classList.toggle("on", space); element("flat").classList.toggle("on", !space);
+    paintSpace();
+  };
+  element("shape").onclick = () => working("Making the vertices once more on the device… The first time takes longest.", async () => {
+    const index = call, answer = await ask("geometry", "&index=" + index, "POST");
+    shape = answer.geometry; shape.call = index; chosen = -1; fate = null; closer = 1; turned = [0.5, -0.35];
+    // With a perspective the last part of a place is how far it is from the camera, so that x, y
+    // and it are the shape as it is. Without one the depth is.
+    const placed = shape.vertices.filter((vertex) => vertex.place).map((vertex) => vertex.place);
+    const deep = placed.some((place) => Math.abs(place[3] - 1) > 1e-4), third = (place) => deep ? place[3] : place[2];
+    const range = (part) => placed.reduce(([least, most], place) => [Math.min(least, part(place)), Math.max(most, part(place))], [Infinity, -Infinity]);
+    const ranges = placed.length ? [range((place) => place[0]), range((place) => place[1]), range(third)] : [[-1, 1], [-1, 1], [0, 1]];
+    const far = Math.max(ranges[2][1], 1e-6);
+    // What is far outside does not make the rest small.
+    const wide = 4 * (deep ? far : 1), kept = ranges.map(([least, most]) => [Math.max(least, -wide), Math.min(most, wide)]);
+    shape.space = { deep, far, middle: kept.map(([least, most]) => (least + most) / 2), reach: Math.max(...kept.map(([least, most]) => most - least), deep ? far / 2 : 2) / 2 * 1.2 };
+    element("whose").textContent = "Geometry of #" + index;
+    element("verdict").textContent = answer.head;
+    element("debug1").textContent = "Debug its " + (shape.stage || "vertex") + " function";
+    element("target").src = "data:image/png;base64," + shape.picture;
+    element("legend").textContent = "Drag to turn, wheel to come closer. The gray lines are " + (deep ? "what the camera sees." : "the edges of the view.");
+    element("geometry").hidden = false;
+    showStage(!element("space").hidden); showFates(); showParts(); paintSpace();
+  });
+  element("outside").onclick = () => { element("geometry").hidden = true; };
+  element("flat").onclick = () => showStage(false);
+  element("deep").onclick = () => showStage(true);
+  element("debug1").onclick = () => { const vertex = shape.vertices[shape.primitives[chosen].vertices[0]]; openShader(shape.call, shape.stage, vertex.at, true); };
+  element("space").onpointerdown = (event) => { moved = [event.clientX, event.clientY]; element("space").setPointerCapture(event.pointerId); };
+  element("space").onpointermove = (event) => {
+    if (!moved) return;
+    turned = [turned[0] + (event.clientX - moved[0]) * 0.01, Math.min(Math.max(turned[1] + (event.clientY - moved[1]) * 0.01, -1.57), 1.57)];
+    moved = [event.clientX, event.clientY];
+    paintSpace();
+  };
+  element("space").onpointerup = element("space").onpointercancel = () => { moved = null; };
+  element("space").onwheel = (event) => { event.preventDefault(); closer = Math.min(Math.max(closer * Math.exp(-event.deltaY * 0.001), 0.1), 50); paintSpace(); };
+  addEventListener("resize", paintSpace);
+  // What each call of a pass costs, the dearest first; the list of calls tells it too.
+  const cost = () => working("Timing the calls of the pass on the device… The first time takes longest.", async () => {
+    const answer = await ask("costs", "&index=" + call, "POST");
+    const known = new Set((answer.costs || []).map((each) => each.call));
+    costs = costs.filter((each) => !known.has(each.call));
+    const most = Math.max(1, ...(answer.costs || []).map((each) => each.took));
+    const rows = [...(answer.costs || [])].sort((a, b) => b.took - a.took).slice(0, 200).map((each) => {
+      const it = row(each), share = make("span", "share");
+      it.prepend(make("span", "time", each.words));
+      share.style.width = 100 * each.took / most + "%";
+      it.append(share);
+      return it;
+    });
+    costs.push(...(answer.costs || []));
+    element("replayed").replaceChildren(make("h2", "", "What its calls cost"), make("div", "row quiet", answer.head), ...rows);
+    element("replayed").scrollTop = 0;
+    showTree();
   });
   const chooseCall = async (index) => {
     call = index;
@@ -233,7 +607,7 @@
   let timed = "";
   const open = async (name) => {
     capture = name;
-    if (name !== timed) { times = []; timed = name; element("replayed").replaceChildren(); showTimes(); }
+    if (name !== timed) { times = []; costs = []; timed = name; element("replayed").replaceChildren(); showTimes(); }
     const answer = await ask("calls", all ? "&all=1" : "");
     ready();
     lines = answer.lines || [];
@@ -261,6 +635,7 @@
   element("second").onclick = () => take("Capturing for a second…", "&seconds=1");
   element("before").onclick = () => replay(true);
   element("after").onclick = () => replay(false);
+  element("costs").onclick = cost;
   element("times").onclick = () => working("Replaying on the device to time the passes… The first time takes longest.", async () => {
     times = (await ask("times", "", "POST")).times || [];
     showTimes();

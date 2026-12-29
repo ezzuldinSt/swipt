@@ -250,8 +250,18 @@ func (s *Server) addDeveloperTools(server *mcp.Server) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "gpu_replay",
 		Title:       "Replay a capture of the GPU's work",
-		Description: "Replay a capture of gpu_capture on the device, as Xcode's Metal debugger does. With call, the frame is played up to that call, and what it draws into, copies to or computes is shown as it is right after it: the color, depth and stencil targets as pictures, even the ones the app never keeps, and buffers as numbers. Compare with before to see what one draw call does. With object too, that texture or buffer at that moment instead. With times, how long the GPU takes for each pass, for its vertices and its pixels, to find what a frame costs. It runs in an app under LLDB, which stands still meanwhile; without one, the captured app is started for it",
+		Description: "Replay a capture of gpu_capture on the device, as Xcode's Metal debugger does. With call, the frame is played up to that call, and what it draws into, copies to or computes is shown as it is right after it: the color, depth and stencil targets as pictures, even the ones the app never keeps, and buffers as numbers. Compare with before to see what one draw call does. With object too, that texture or buffer at that moment instead. With pixel, which clears, draw calls, copies and dispatches of the whole capture changed that pixel, each with the color after it and the line of source it was made at: the way to find what paints something wrong. With times, how long the GPU takes for each pass, for its vertices and its pixels, to find what a frame costs; and with times and a call, how long each draw call, dispatch or copy of that call's pass takes, to find the dear one. It runs in an app under LLDB, which stands still meanwhile; without one, the captured app is started for it",
 	}, s.gpuReplay)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "gpu_geometry",
+		Title:       "Show the geometry of a draw call",
+		Description: "Show what the vertex function of a captured draw call makes, or its mesh function, or what its patches are divided into, as Xcode's geometry viewer does: it runs once more on the device's GPU, and every point, line or triangle is told with where its vertices are, on the screen too, and all their other outputs; and whether it gets to pixels, or why not: turned away and culled, outside of the view, behind the camera, without an area, or with a place that is no number. The way to find why a model is not to be seen or is torn. The picture is what the call draws into with the lines of its triangles over it. gpu_shader with stage vertex, or mesh, then follows the function for one vertex",
+	}, s.gpuGeometry)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "gpu_shader",
+		Title:       "Debug a shader of a capture",
+		Description: "Debug a shader as Xcode's shader debugger does: it runs once more on the device's GPU for one pixel, one vertex or one thread of a captured call, also of its mesh or object function, and tells what every variable was set to, which branches and loops it went, and what the functions it calls got and returned, beside the lines of its source; with steps, one after another. Use gpu_replay with pixel first to find the call that paints a pixel wrong. The source is the one the app made its library from while it ran; an app that came with its shaders compiled needs file, the .metal file they were made from. With draw and a changed source, see what the call would draw with it, without building the app anew. Up to 8000 notes of a run fit, so of a long or endless loop the beginning is told",
+	}, s.gpuShader)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "debug_registers",
 		Title:       "Read the stopped thread's registers",
@@ -944,7 +954,8 @@ type gpuReplayInput struct {
 	Call    *int   `json:"call,omitempty" jsonschema:"The number of the call to play to, as in #42"`
 	Before  bool   `json:"before,omitempty" jsonschema:"Show how things are right before the call instead of after it"`
 	Object  string `json:"object,omitempty" jsonschema:"Show this texture or buffer, by its address or label, instead of what the call changes"`
-	Times   bool   `json:"times,omitempty" jsonschema:"Measure how long the GPU takes for each pass"`
+	Times   bool   `json:"times,omitempty" jsonschema:"Measure how long the GPU takes for each pass; with call too, for each call of the pass it is in"`
+	Pixel   []int  `json:"pixel,omitempty" jsonschema:"Tell which calls of the whole capture changed this pixel, and to what: its x and y from the upper left corner, in the pixels of the texture. It is one of the texture the call draws into, or of object, or without either of the picture shown on the screen"`
 }
 
 func (s *Server) gpuReplay(ctx context.Context, req *mcp.CallToolRequest, input gpuReplayInput) (*mcp.CallToolResult, any, error) {
@@ -952,8 +963,15 @@ func (s *Server) gpuReplay(ctx context.Context, req *mcp.CallToolRequest, input 
 	if err != nil {
 		return nil, nil, err
 	}
-	if input.Times == (input.Call != nil) {
-		return nil, nil, E.New("give either call, to see what is drawn by then, or times")
+	switch {
+	case input.Pixel != nil && (input.Times || input.Before):
+		return nil, nil, E.New("pixel goes with call or object, or alone")
+	case input.Pixel != nil && len(input.Pixel) != 2:
+		return nil, nil, E.New("pixel is two numbers, x and y")
+	case input.Times && (input.Before || input.Object != ""):
+		return nil, nil, E.New("times goes alone, or with a call for what each call of its pass costs")
+	case input.Pixel == nil && !input.Times && input.Call == nil:
+		return nil, nil, E.New("give call, to see what is drawn by then, or times, or pixel")
 	}
 	capture, err := developer.Capture(input.Capture)
 	if err != nil {
@@ -961,7 +979,12 @@ func (s *Server) gpuReplay(ctx context.Context, req *mcp.CallToolRequest, input 
 	}
 	var targets []gputrace.Target
 	calls := 0
-	if input.Call != nil {
+	var looked gputrace.Target
+	if input.Pixel != nil {
+		if looked, err = capture.PixelAt(input.Call, input.Object); err != nil {
+			return nil, nil, err
+		}
+	} else if input.Call != nil && !input.Times {
 		if targets, calls, err = capture.ReplayAt(*input.Call, input.Before, input.Object); err != nil {
 			return nil, nil, err
 		}
@@ -971,9 +994,13 @@ func (s *Server) gpuReplay(ctx context.Context, req *mcp.CallToolRequest, input 
 		if err != nil {
 			return nil, nil, err
 		}
-		note := ""
-		if started {
-			note = "\n(" + run.Bundle + " was started for it as run " + run.ID + ", held before it shows anything; debug_lldb with close ends it)"
+		note := startedNote(run, started)
+		if input.Times && input.Call != nil {
+			costs, err := run.ReplayCosts(ctx, capture, *input.Call, progressOf(ctx, req))
+			if err != nil {
+				return nil, nil, err
+			}
+			return textResult(costs.Text(capture.Trace) + note), nil, nil
 		}
 		if input.Times {
 			times, err := run.ReplayTimes(ctx, capture)
@@ -981,6 +1008,13 @@ func (s *Server) gpuReplay(ctx context.Context, req *mcp.CallToolRequest, input 
 				return nil, nil, err
 			}
 			return textResult(capture.Trace.TimesText(times) + note), nil, nil
+		}
+		if input.Pixel != nil {
+			history, err := run.ReplayPixel(ctx, capture, looked, input.Pixel[0], input.Pixel[1], progressOf(ctx, req))
+			if err != nil {
+				return nil, nil, err
+			}
+			return textResult(history.Text(capture.Trace) + note), nil, nil
 		}
 		replayed, err := run.ReplayTargets(ctx, capture, targets, calls)
 		if err != nil {
@@ -990,24 +1024,141 @@ func (s *Server) gpuReplay(ctx context.Context, req *mcp.CallToolRequest, input 
 		if input.Before {
 			when = "before"
 		}
-		var text strings.Builder
-		text.WriteString("right " + when + " #" + strconv.Itoa(*input.Call) + " " + capture.Trace.Calls[*input.Call].Text())
-		result := textResult("")
-		for index := range replayed {
-			text.WriteString("\n" + replayed[index].Text())
-			if replayed[index].Width == 0 {
-				continue
-			}
-			picture, err := replayed[index].PNG()
-			if err != nil {
-				text.WriteString(": " + err.Error())
-				continue
-			}
-			result.Content = append(result.Content, &mcp.ImageContent{Data: picture, MIMEType: "image/png"})
+		return replayedResult("right "+when+" #"+strconv.Itoa(*input.Call)+" "+capture.Trace.Calls[*input.Call].Text(), replayed, note), nil, nil
+	})
+}
+
+type gpuGeometryInput struct {
+	Run        string `json:"run,omitempty" jsonschema:"The run under LLDB to replay in; when left out, the newest there is, or the captured app is started"`
+	Capture    string `json:"capture,omitempty" jsonschema:"The saved capture; the newest when left out"`
+	Call       int    `json:"call" jsonschema:"The number of the draw call, as in #42"`
+	Primitives *int   `json:"primitives,omitempty" jsonschema:"Tell so many of its points, lines or triangles with all that the vertex function gives for their vertices, up to 1000; 20 when left out"`
+}
+
+func (s *Server) gpuGeometry(ctx context.Context, req *mcp.CallToolRequest, input gpuGeometryInput) (*mcp.CallToolResult, any, error) {
+	developer, err := s.developer()
+	if err != nil {
+		return nil, nil, err
+	}
+	capture, err := developer.Capture(input.Capture)
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, err = capture.Drawing(input.Call); err != nil {
+		return nil, nil, err
+	}
+	told := 20
+	if input.Primitives != nil {
+		told = min(max(*input.Primitives, 0), 1000)
+	}
+	return mcp.StartTaskFor(ctx, req, func(ctx context.Context, _ *mcp.ServerTask) (*mcp.CallToolResult, any, error) {
+		run, started, err := developer.Replayer(ctx, capture, input.Run, progressOf(ctx, req))
+		if err != nil {
+			return nil, nil, err
 		}
-		result.Content[0] = &mcp.TextContent{Text: text.String() + note}
+		geometry, picture, err := run.ReplayGeometry(ctx, capture, input.Call)
+		if err != nil {
+			return nil, nil, err
+		}
+		result := textResult("#" + strconv.Itoa(input.Call) + " " + capture.Trace.Calls[input.Call].Text() + "\n" + geometry.Text(told) + startedNote(run, started))
+		result.Content = append(result.Content, &mcp.ImageContent{Data: picture, MIMEType: "image/png"})
 		return result, nil, nil
 	})
+}
+
+type gpuShaderInput struct {
+	Run     string `json:"run,omitempty" jsonschema:"The run under LLDB to replay in; when left out, the newest there is, or the captured app is started"`
+	Capture string `json:"capture,omitempty" jsonschema:"The saved capture; the newest when left out"`
+	Call    int    `json:"call" jsonschema:"The number of the draw call or dispatch, as in #42"`
+	Stage   string `json:"stage,omitempty" jsonschema:"fragment for a draw call, which it is when left out, or vertex; for one that draws meshes mesh or object in place of vertex"`
+	At      []int  `json:"at,omitempty" jsonschema:"What to follow: for a fragment function the pixel's x and y from the upper left corner; for a vertex function the vertex and its instance, and the patch where it draws such; for a kernel, an object or a mesh function the thread's position in the grid, as three numbers, and for a mesh behind them the position of its object. gpu_geometry tells the numbers of vertices, patches, meshes and objects"`
+	Steps   int    `json:"steps,omitempty" jsonschema:"Tell this many of its steps one by one too, up to 2000"`
+	Pass    int    `json:"pass,omitempty" jsonschema:"Which of its runs to tell, from 1, where one call runs it more than once for the same pixel; the last when left out, whose color stays"`
+	Source  string `json:"source,omitempty" jsonschema:"Use this source for the shader's library instead of the one of the app: all of it, with every function the app uses"`
+	File    string `json:"file,omitempty" jsonschema:"Like source, from a .metal file on this computer, with the project's headers it includes. Needed where the app came with its shaders compiled"`
+	Draw    bool   `json:"draw,omitempty" jsonschema:"With source or file: show what the call draws or writes with it, instead of following it"`
+}
+
+// shaderStepsMost is how many steps are told one by one.
+const shaderStepsMost = 2000
+
+func (s *Server) gpuShader(ctx context.Context, req *mcp.CallToolRequest, input gpuShaderInput) (*mcp.CallToolResult, any, error) {
+	developer, err := s.developer()
+	if err != nil {
+		return nil, nil, err
+	}
+	want := devtools.ShaderRun{Call: input.Call, Stage: input.Stage, Source: input.Source}
+	switch {
+	case input.Source != "" && input.File != "":
+		return nil, nil, E.New("give source or file, not both")
+	case input.Draw && input.Source == "" && input.File == "":
+		return nil, nil, E.New("draw shows another source at work: give source or file")
+	case len(input.At) > len(want.At)+len(want.Of) || !input.Draw && len(input.At) == 0:
+		return nil, nil, E.New("at is a pixel's x and y, a vertex with its instance and its patch, or a thread's position with that of a mesh's object behind it")
+	}
+	copy(want.Of[:], input.At[copy(want.At[:], input.At):])
+	if input.File != "" {
+		if want.Source, err = devtools.ShaderSource(input.File); err != nil {
+			return nil, nil, err
+		}
+	}
+	capture, err := developer.Capture(input.Capture)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !input.Draw {
+		if _, err = capture.CheckShader(want); err != nil {
+			return nil, nil, err
+		}
+	}
+	return mcp.StartTaskFor(ctx, req, func(ctx context.Context, _ *mcp.ServerTask) (*mcp.CallToolResult, any, error) {
+		run, started, err := developer.Replayer(ctx, capture, input.Run, progressOf(ctx, req))
+		if err != nil {
+			return nil, nil, err
+		}
+		note := startedNote(run, started)
+		if input.Draw {
+			replayed, err := run.ReplayShader(ctx, capture, want)
+			if err != nil {
+				return nil, nil, err
+			}
+			return replayedResult("right after #"+strconv.Itoa(input.Call)+" "+capture.Trace.Calls[input.Call].Text()+", with the other source", replayed, note), nil, nil
+		}
+		trace, err := run.TraceShader(ctx, capture, want, progressOf(ctx, req))
+		if err != nil {
+			return nil, nil, err
+		}
+		return textResult(trace.Text(input.Pass, min(input.Steps, shaderStepsMost)) + note), nil, nil
+	})
+}
+
+// startedNote tells that an app was started for a replay.
+func startedNote(run *devtools.Run, started bool) string {
+	if !started {
+		return ""
+	}
+	return "\n(" + run.Bundle + " was started for it as run " + run.ID + ", held before it shows anything; debug_lldb with close ends it)"
+}
+
+// replayedResult answers what targets hold, textures as pictures.
+func replayedResult(head string, replayed []gputrace.Replayed, note string) *mcp.CallToolResult {
+	var text strings.Builder
+	text.WriteString(head)
+	result := textResult("")
+	for index := range replayed {
+		text.WriteString("\n" + replayed[index].Text())
+		if replayed[index].Width == 0 {
+			continue
+		}
+		picture, err := replayed[index].PNG()
+		if err != nil {
+			text.WriteString(": " + err.Error())
+			continue
+		}
+		result.Content = append(result.Content, &mcp.ImageContent{Data: picture, MIMEType: "image/png"})
+	}
+	result.Content[0] = &mcp.TextContent{Text: text.String() + note}
+	return result
 }
 
 // gpuPicturesMost is how many of a texture's pictures are answered: it may have many slices.

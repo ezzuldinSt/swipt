@@ -1,6 +1,7 @@
 package gputrace
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	E "github.com/sagernet/sing/common/exceptions"
 )
@@ -34,6 +36,14 @@ type Trace struct {
 	index  map[string]stored
 	store  func() ([]byte, error)
 	latest map[uint64]*Object
+	// now is the call that is taken, -1 before the capture. placed and numbered are what Metal 4
+	// has instead of the objects themselves: the buffers by address, and the rest by number. gone
+	// are buffers in whose place another was made, and parents what the device cut buffers out of.
+	now      int
+	gone     []*Object
+	parents  []stretch
+	placed   []*Object
+	numbered map[resourceID]*Object
 }
 
 // Object is an object of Metal.
@@ -54,6 +64,36 @@ type Object struct {
 	arguments []Argument
 	// number is what Apple's replaying engine knows it by, 0 if it does not.
 	number uint64
+	// handed are the numbers it is given later: the texture of a picture for the screen is
+	// another to the engine each time the picture hands it out.
+	handed []handedOut
+	// gpu is a buffer's address on the GPU, table what is put into an argument table, and again
+	// the command buffer that this is one filling of.
+	gpu   uint64
+	table []tableEntry
+	again *Object
+}
+
+// handedOut is a number that an object has from a call on.
+type handedOut struct {
+	call   int
+	number uint64
+}
+
+// NumberAt answers what the engine knows an object by once so many calls are made.
+func (o *Object) NumberAt(calls int) uint64 {
+	number := o.number
+	for _, later := range o.handed {
+		if later.call < calls {
+			number = later.number
+		}
+	}
+	return number
+}
+
+// has tells whether the engine knows an object by a number.
+func (o *Object) has(number uint64) bool {
+	return o.number == number || slices.ContainsFunc(o.handed, func(later handedOut) bool { return later.number == number })
 }
 
 // Argument is something a function of a pipeline takes.
@@ -116,7 +156,7 @@ func Open(folder string) (*Trace, error) {
 	if err != nil {
 		return nil, E.Cause(err, "read the capture's index")
 	}
-	t := &Trace{Folder: folder, latest: make(map[uint64]*Object)}
+	t := &Trace{Folder: folder, latest: make(map[uint64]*Object), numbered: make(map[resourceID]*Object), now: -1}
 	t.store = sync.OnceValues(func() ([]byte, error) { return readWhole(filepath.Join(folder, "store0"), fileMost) })
 	if t.index, err = readIndex(index); err != nil {
 		return nil, err
@@ -148,8 +188,17 @@ func Open(folder string) (*Trace, error) {
 	}
 	encoders := make(map[*Object]*Encoder)
 	buffers := make(map[*Object]*CommandBuffer)
-	for index, call := range t.Calls {
-		call.Index = index
+	all := t.Calls
+	t.Calls = make([]*Call, 0, len(all))
+	for _, call := range all {
+		// Where a pipeline is made there are notes on what it takes. They are no calls: whoever
+		// counts them asks the replaying engine for others than are meant.
+		if call.Function == reflection {
+			t.take(call)
+			continue
+		}
+		call.Index, t.now = len(t.Calls), len(t.Calls)
+		t.Calls = append(t.Calls, call)
 		t.take(call)
 		t.arrange(call, buffers, encoders)
 	}
@@ -197,6 +246,14 @@ func (t *Trace) callsOf(file string) ([]*Call, error) {
 // that fits is meant.
 var madeClasses = [][2]string{
 	{"newCommandQueue", "MTLCommandQueue"},
+	{"newMTL4CommandQueue", "MTL4CommandQueue"},
+	{"newCommandAllocator", "MTL4CommandAllocator"},
+	{"newArgumentTable", "MTL4ArgumentTable"},
+	{"newCompiler", "MTL4Compiler"},
+	{"newCounterHeap", "MTL4CounterHeap"},
+	{"newTextureViewPool", "MTLTextureViewPool"},
+	{"newTensor", "MTLTensor"},
+	{"machineLearningCommandEncoder", "MTLMachineLearningCommandEncoder"},
 	{"newRenderPipelineState", "MTLRenderPipelineState"},
 	{"newComputePipelineState", "MTLComputePipelineState"},
 	{"newDepthStencilState", "MTLDepthStencilState"},
@@ -273,6 +330,9 @@ func (t *Trace) take(call *Call) {
 			t.Objects = append(t.Objects, object)
 		}
 		call.Result.Object = t.latest[call.Result.Bits]
+		if call.Function == "CAMetalDrawable_texture" && call.Result.Object.Made != call && call.number != 0 {
+			call.Result.Object.handed = append(call.Result.Object.handed, handedOut{call.Index, call.number})
+		}
 		if call.Result.Object.Label == "" {
 			call.Result.Object.Label = t.label(call.Result.Object)
 		}
@@ -281,6 +341,10 @@ func (t *Trace) take(call *Call) {
 	if receiver == nil || call.Unread {
 		return
 	}
+	if isMetal4(call.Function) {
+		t.resolve(call)
+	}
+	t.takeMetal4(call)
 	argument := func(index int) Value {
 		if index < len(call.Arguments) {
 			return call.Arguments[index]
@@ -294,6 +358,9 @@ func (t *Trace) take(call *Call) {
 		}
 	case method == "setLabel":
 		receiver.Label = argument(0).Text
+		if receiver.again != nil {
+			receiver.again.Label = receiver.Label
+		}
 	case method == "allocatedSize":
 		receiver.Size = argument(0).Bits
 	case strings.HasPrefix(method, "newBuffer") && call.Result != nil && call.Result.Object != nil:
@@ -369,7 +436,7 @@ func (t *Trace) reflect(object *Object, arguments []Value) {
 // arrange puts a call where it belongs among the command buffers.
 func (t *Trace) arrange(call *Call, buffers map[*Object]*CommandBuffer, encoders map[*Object]*Encoder) {
 	receiver := call.Receiver
-	if receiver == nil {
+	if receiver == nil || t.commits(call, buffers) {
 		return
 	}
 	made := func() *Object {
@@ -398,6 +465,10 @@ func (t *Trace) arrange(call *Call, buffers map[*Object]*CommandBuffer, encoders
 	}
 	if object := made(); object != nil && object.Class == "MTLCommandBuffer" {
 		buffer := &CommandBuffer{Object: object, Queue: receiver}
+		if isMetal4(call.Function) {
+			// The queue is only told at the end.
+			buffer.Queue = nil
+		}
 		buffers[object] = buffer
 		t.Buffers = append(t.Buffers, buffer)
 		return
@@ -415,7 +486,7 @@ func (t *Trace) arrange(call *Call, buffers map[*Object]*CommandBuffer, encoders
 	if object := made(); object != nil && strings.HasSuffix(object.Class, "CommandEncoder") {
 		encoder := &Encoder{Object: object, Buffer: buffer}
 		if len(call.Arguments) > 0 && strings.HasSuffix(object.Class, "RenderCommandEncoder") {
-			encoder.Pass = t.pass(call.Arguments[0])
+			encoder.Pass = t.pass(call.Arguments[0], isMetal4(call.Function))
 		}
 		encoders[object] = encoder
 		buffer.Encoders = append(buffer.Encoders, encoder)
@@ -444,8 +515,8 @@ func work(function string) workKind {
 		return workDraw
 	case strings.HasPrefix(method, "dispatch"):
 		return workDispatch
-	case class == "MTLBlitCommandEncoder" && (strings.HasPrefix(method, "copy") || strings.HasPrefix(method, "fill") || strings.HasPrefix(method, "generateMipmaps")),
-		class == "MTLAccelerationStructureCommandEncoder" && (strings.HasPrefix(method, "build") || strings.HasPrefix(method, "refit") || strings.HasPrefix(method, "copy")):
+	case (class == "MTLBlitCommandEncoder" || class == "MTL4ComputeCommandEncoder") && (strings.HasPrefix(method, "copy") || strings.HasPrefix(method, "fill") || strings.HasPrefix(method, "generateMipmaps")),
+		(class == "MTLAccelerationStructureCommandEncoder" || class == "MTL4ComputeCommandEncoder") && (strings.HasPrefix(method, "build") || strings.HasPrefix(method, "refit") || strings.HasPrefix(method, "copy")):
 		return workCopy
 	}
 	return workNone
@@ -546,23 +617,55 @@ func (t *Trace) words(value Value) []uint64 {
 // label answers the label in an object's descriptor, for the objects that are only given one
 // there.
 func (t *Trace) label(object *Object) string {
-	places := map[string]struct{ length, first, last int }{
-		"MTLRenderPipelineState": {3816, 2176, 2208}, "MTLDepthStencilState": {152, 24, 48},
-	}
-	place, known := places[object.Class]
-	if !known || object.Made == nil {
+	data, words := t.descriptor(object)
+	if words == nil {
 		return ""
 	}
-	for _, value := range object.Made.Arguments {
-		if t.words(value) == nil {
-			continue
-		}
-		if data, err := t.Contents(value.Text); err == nil && len(data) == place.length {
-			label, _, _ := strings.Cut(string(data[place.first:place.last]), "\x00")
+	// The word it is at, and how many others there are.
+	type place struct{ at, others int }
+	places := map[string][]place{
+		"MTLRenderPipelineState": {{pipelineLabel, 475}, {1, 214}}, "MTLDepthStencilState": {{3, 17}}, "MTLSamplerState": {{11, 26}}, "MTL4ArgumentTable": {{2, 6}},
+	}
+	for _, one := range places[object.Class] {
+		if label, length := textAt(data, one.at); length > 0 && len(words) == length+one.others {
 			return label
 		}
 	}
+	if strings.HasSuffix(object.Class, "PipelineState") && isMetal4(object.Made.Function) {
+		label, _ := textAt(data, 1)
+		return label
+	}
 	return ""
+}
+
+// pipelineLabel is the word of a render pipeline's descriptor that its label is at.
+const pipelineLabel = 272
+
+// descriptor answers what an object was made by, as bytes and as numbers.
+func (t *Trace) descriptor(object *Object) (data []byte, words []uint64) {
+	if object == nil || object.Made == nil {
+		return nil, nil
+	}
+	for _, value := range object.Made.Arguments {
+		if words = t.words(value); words != nil {
+			data, _ = t.Contents(value.Text)
+			return data, words
+		}
+	}
+	return nil, nil
+}
+
+// textAt answers the text that a descriptor has at a word, and how many words it takes: it ends with
+// a 0 and is filled up.
+func textAt(data []byte, word int) (text string, length int) {
+	if word < 0 || 8*word >= len(data) {
+		return "", 0
+	}
+	end := bytes.IndexByte(data[8*word:], 0)
+	if end < 0 || !utf8.Valid(data[8*word:8*word+end]) {
+		return "", 0
+	}
+	return string(data[8*word : 8*word+end]), end/8 + 1
 }
 
 // Pass is what a render pass draws into.
@@ -585,15 +688,17 @@ type Attachment struct {
 }
 
 // A pass's descriptor has the color attachments that are set, each behind its index, then -1,
-// then depth and stencil.
+// then depth and stencil. One of Metal 4 begins a word earlier, has more behind the depth, and
+// tells what the stencil is cleared to.
 const (
 	passFirst        = 2
+	passFirst4       = 1
 	attachmentLength = 17
 	attachmentLoad   = 8
 	attachmentClear  = 11
 )
 
-func (t *Trace) pass(descriptor Value) *Pass {
+func (t *Trace) pass(descriptor Value, metal4 bool) *Pass {
 	words := t.words(descriptor)
 	if words == nil {
 		return nil
@@ -610,6 +715,9 @@ func (t *Trace) pass(descriptor Value) *Pass {
 	}
 	pass := &Pass{Colors: make(map[int]Attachment)}
 	at := passFirst
+	if metal4 {
+		at = passFirst4
+	}
 	for at < len(words) && words[at] != math.MaxUint64 {
 		if words[at] > 7 {
 			return nil
@@ -618,6 +726,10 @@ func (t *Trace) pass(descriptor Value) *Pass {
 			pass.Colors[int(words[at])] = *attachment
 		}
 		at += attachmentLength
+	}
+	if metal4 {
+		pass.Depth, pass.Stencil = read(at+2, 1), read(at+24, 1)
+		return pass
 	}
 	pass.Depth = read(at+1, 1)
 	pass.Stencil = read(at+1+attachmentLength, 0)

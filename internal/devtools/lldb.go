@@ -18,6 +18,7 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/swipt-automation/swipt/internal/coredevice/debugserver"
 	"github.com/swipt-automation/swipt/internal/debugger"
+	"github.com/swipt-automation/swipt/internal/gputrace"
 	"github.com/swipt-automation/swipt/internal/lldb"
 	"github.com/swipt-automation/swipt/internal/symbols"
 )
@@ -29,9 +30,13 @@ import (
 type LLDB struct {
 	// capturing is held while a capture of the GPU is made or replayed. remotes are where
 	// captures are in the app's own folder, by their folders here, and replay is what replays
-	// them.
+	// them. placed tells that the one that is there has its addresses where the GPU has room, moved
+	// is how, and lent counts those there were.
 	capturing sync.Mutex
 	remotes   map[string]string
+	placed    bool
+	moved     *gputrace.Move
+	lent      int
 	replay    *gpuReplay
 
 	manager *Manager

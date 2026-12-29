@@ -48,6 +48,7 @@ var meanings = map[string][]string{
 	"drawPrimitives": primitives, "drawIndexedPrimitives": primitives, "drawPatches": nil,
 	"indexType": {"uint16", "uint32"}, "setCullMode": {"none", "front", "back"}, "setFrontFacingWinding": {"clockwise", "counterclockwise"},
 	"setTriangleFillMode": {"fill", "lines"}, "setDepthClipMode": {"clip", "clamp"}, "setPurgeableState": {"", "keep current", "non-volatile", "volatile", "empty"},
+	"visibilityOptions": {"none", "device", "resource alias", "device and resource alias"},
 }
 
 var (
@@ -97,6 +98,13 @@ func (v Value) text(meaning []string) string {
 	case KindNatural:
 		if meaning != nil {
 			return named(meaning, v.Bits)
+		}
+		if v.Object != nil {
+			text := v.Object.Title()
+			if v.Offset > 0 {
+				text += " + " + strconv.FormatUint(v.Offset, 10)
+			}
+			return text
 		}
 		return strconv.FormatUint(v.Bits, 10)
 	case KindNumber:
@@ -152,6 +160,10 @@ func (c *Call) Text() string {
 			var meaning []string
 			if index < len(parts) {
 				meaning = meanings[parts[index]]
+				if stages, told := stagesText(parts[index], value.Bits); told && value.Kind == KindNatural {
+					text.WriteString(stages)
+					continue
+				}
 			}
 			text.WriteString(value.text(meaning))
 		}
@@ -217,12 +229,16 @@ func (e *Encoder) Kind() string {
 	return strings.ToLower(kind[:1]) + kind[1:] + " pass"
 }
 
+func (e *Encoder) title() string {
+	if e.Object.Label == "" {
+		return e.Kind()
+	}
+	return e.Kind() + " " + strconv.Quote(e.Object.Label)
+}
+
 // Text is the pass in a line.
 func (e *Encoder) Text() string {
-	text := e.Kind()
-	if e.Object.Label != "" {
-		text += " " + strconv.Quote(e.Object.Label)
-	}
+	text := e.title()
 	var does []string
 	for _, part := range []struct {
 		count     int
@@ -302,6 +318,9 @@ func (l Line) text() string {
 	}
 	return text
 }
+
+// CallLine tells a call in a line.
+func (t *Trace) CallLine(call *Call) Line { return t.line(0, call) }
 
 func (t *Trace) line(depth int, call *Call) Line {
 	line := Line{Depth: depth, Text: "#" + strconv.Itoa(call.Index) + " " + call.Text(), Call: &call.Index}
@@ -466,6 +485,15 @@ func (t *Trace) State(call *Call) []*Call {
 		if strings.HasSuffix(strings.SplitN(method, "_", 2)[0], "BufferOffset") {
 			key += " offset"
 		}
+		if method == "setArgumentTable_atStages" && len(earlier.Arguments) > 1 {
+			// Each stage has its own.
+			for bit := range stageNames {
+				if earlier.Arguments[1].Bits&(1<<bit) != 0 {
+					state[key+" "+strconv.Itoa(bit)] = earlier
+				}
+			}
+			continue
+		}
 		state[key] = earlier
 	}
 	calls := make([]*Call, 0, len(state))
@@ -473,7 +501,7 @@ func (t *Trace) State(call *Call) []*Call {
 		calls = append(calls, set)
 	}
 	slices.SortFunc(calls, func(a, b *Call) int { return a.Index - b.Index })
-	return calls
+	return slices.Compact(calls)
 }
 
 // CallText is DescribeCall as text.
@@ -500,9 +528,14 @@ func (t *Trace) DescribeCall(call *Call) []Section {
 				line.Object = used.address()
 			}
 			setup.Lines = append(setup.Lines, line)
-			if strings.HasSuffix(set.Method(), "PipelineState") {
+			switch {
+			case strings.HasSuffix(set.Method(), "PipelineState"):
 				for _, detail := range t.details(used) {
 					setup.Lines = append(setup.Lines, Line{Depth: 2, Text: detail})
+				}
+			case strings.HasPrefix(set.Method(), "setArgumentTable") && used != nil:
+				for _, bound := range t.Bound(used, call) {
+					setup.Lines = append(setup.Lines, Line{Depth: 2, Text: bound.text(), Object: bound.Object.address()})
 				}
 			}
 		}
@@ -578,18 +611,19 @@ func (t *Trace) details(object *Object) []string {
 			}
 		}
 	case "MTLRenderPipelineState":
-		for index, stage := range []string{"vertex", "fragment"} {
-			if function := t.latest[word(index+1)]; function != nil && word(index+1) != 0 {
-				add(stage, ": ", function.Title())
+		for _, stage := range []string{"object", "mesh", "vertex", "fragment"} {
+			if _, name := t.function(object, stage); name != "" {
+				add(stage, ": function ", name)
 			}
 		}
 	case "MTLComputePipelineState":
-		if object.Made != nil {
-			for _, value := range object.Made.Arguments {
-				if value.Object != nil && value.Object.Class == "MTLFunction" {
-					add("kernel: ", value.Object.Title())
-				}
-			}
+		if _, name := t.function(object, "kernel"); name != "" {
+			add("kernel: function ", name)
+		}
+	case "MTL4ArgumentTable":
+		data, _ := t.descriptor(object)
+		if _, length := textAt(data, 2); length > 0 && len(words) == length+6 {
+			add("holds up to ", plural(int(word(2+length)), "buffer", "buffers"), ", ", plural(int(word(4+length)), "texture", "textures"), " and ", plural(int(word(3+length)), "sampler", "samplers"))
 		}
 	case "MTLDepthStencilState":
 		if len(words) > 1 {
@@ -781,7 +815,20 @@ func (t *Trace) Uses(object *Object) []*Call {
 
 // Source answers the source a library was made from, if it was made from source.
 func (t *Trace) Source(library *Object) (string, bool) {
-	if library == nil || library.Made == nil || !strings.Contains(library.Made.Function, "newLibraryWithSource") {
+	if library == nil || library.Made == nil {
+		return "", false
+	}
+	if library.Made.Function == "MTL4Compiler_newLibraryWithDescriptor_error" && len(library.Made.Arguments) > 0 {
+		// The descriptor has the name that the source is stored by.
+		descriptor, err := t.Contents(library.Made.Arguments[0].Text)
+		if err != nil || len(descriptor) < 32 {
+			return "", false
+		}
+		name, _, _ := strings.Cut(string(descriptor[24:]), "\x00")
+		source, err := t.Contents(name)
+		return strings.TrimRight(string(source), "\x00"), err == nil && len(source) > 0
+	}
+	if !strings.Contains(library.Made.Function, "newLibraryWithSource") {
 		return "", false
 	}
 	for _, value := range library.Made.Arguments {
