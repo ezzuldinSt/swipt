@@ -127,13 +127,28 @@ type Entry struct {
 	// path.
 	Process    string
 	Executable string
-	// Image is the path of the library or executable that logged.
-	Image     string
-	Thread    uint64
-	Level     Level
-	Subsystem string
-	Category  string
-	Message   string
+	// ProcessUUID is the build of the executable.
+	ProcessUUID UUID
+	// Image is the path of the library or executable that logged, ImageUUID its build, and
+	// ImageOffset how far in it the call returns.
+	Image       string
+	ImageUUID   UUID
+	ImageOffset uint32
+	Thread      uint64
+	// Activity is the activity it was logged in, and Parent the one that was begun in.
+	Activity, Parent uint64
+	Level            Level
+	Subsystem        string
+	Category         string
+	Message          string
+}
+
+// UUID names a build of a binary.
+type UUID [16]byte
+
+// String writes the UUID as tools of Apple's do.
+func (u UUID) String() string {
+	return fmt.Sprintf("%X-%X-%X-%X-%X", u[:4], u[4:6], u[6:8], u[8:10], u[10:])
 }
 
 // A ParseError is a record ParseEntry could not read, with its bytes.
@@ -182,6 +197,12 @@ func parseEntry(data []byte) (Entry, error) {
 	entry.Time = time.Unix(int64(seconds), int64(microseconds)*int64(time.Microsecond))
 	entry.Level = Level(data[68])
 	entry.Thread = binary.LittleEndian.Uint64(data[83:])
+	// These fields were compared with those of 1,728 entries that the device's own archive has too.
+	// The highest bit of an activity is no part of it.
+	entry.ProcessUUID, entry.ImageUUID = UUID(data[21:37]), UUID(data[91:107])
+	entry.Activity = binary.LittleEndian.Uint64(data[39:]) &^ (1 << 63)
+	entry.Parent = binary.LittleEndian.Uint64(data[47:]) &^ (1 << 63)
+	entry.ImageOffset = binary.LittleEndian.Uint32(data[113:])
 	imageSize := int(binary.LittleEndian.Uint16(data[107:]))
 	messageSize := int(binary.LittleEndian.Uint16(data[109:]))
 	subsystemSize := int(binary.LittleEndian.Uint32(data[117:]))

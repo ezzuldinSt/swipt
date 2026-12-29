@@ -309,8 +309,10 @@ func Signal(ctx context.Context, device *coredevice.Device, pid uint64, signal i
 // Termination is how a process ended (monitorprocesstermination's status).
 type Termination struct {
 	ExitCode int
-	// Raw is the whole output the device answered, whose shape for a process a signal
-	// ended no source documents.
+	// Signal is what ended it, 0 for a process that ended itself. The device tells it as
+	// terminatingSignal, and then no exitCode (iPhone18,2, iOS 27.0.1).
+	Signal int
+	// Raw is the whole output the device answered.
 	Raw map[string]any
 }
 
@@ -361,15 +363,18 @@ func (m *TerminationMonitor) Wait(ctx context.Context) (Termination, error) {
 			return Termination{}, E.Cause(err, "apps: wait for process ", m.pid)
 		}
 		status, _ := output["status"].(map[string]any)
-		termination := Termination{Raw: output}
-		switch code := status["exitCode"].(type) {
-		case int64:
-			termination.ExitCode = int(code)
-		case uint64:
-			termination.ExitCode = int(code)
-		}
-		return termination, nil
+		return Termination{ExitCode: number(status["exitCode"]), Signal: number(status["terminatingSignal"]), Raw: output}, nil
 	}
+}
+
+func number(value any) int {
+	switch value := value.(type) {
+	case int64:
+		return int(value)
+	case uint64:
+		return int(value)
+	}
+	return 0
 }
 
 // Close gives the wait up.
