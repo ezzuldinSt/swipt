@@ -228,6 +228,7 @@ func (c *Crash) frames(names Names, stacks ...[]CrashFrame) [][]Frame {
 				places = []Place{{Function: frame.Symbol, Offset: frame.SymbolLocation, File: frame.File, Line: frame.Line, Inlined: frame.Inlined}}
 			}
 			if len(places) == 0 {
+				names.lacks(image.UUID, frame.Offset)
 				places = []Place{{}}
 			}
 			named.Missing = !places[0].Local && ofApp(image.Path)

@@ -77,6 +77,17 @@ func (t *Table) Lookup(address uint64) (Function, bool) {
 	return Function{Name: displayName(name), Start: symbol.Address, Offset: address - symbol.Address}, true
 }
 
+// Coverage tells how many functions the binary has by its list of their starts, and how many of them
+// have a name.
+func (t *Table) Coverage() (functions, named int) {
+	for _, start := range t.starts {
+		if function, found := t.Lookup(start); found && function.Name != "" {
+			named++
+		}
+	}
+	return len(t.starts), named
+}
+
 // redactedName is the name the shared cache gives the symbols it keeps apart, in a file
 // that is not in a process's memory.
 const redactedName = "<redacted>"

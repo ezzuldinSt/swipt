@@ -85,6 +85,8 @@ type crashReportReadInput struct {
 	Process string `json:"process,omitempty" jsonschema:"In a report of many processes, as a stackshot or a memory report is, the one to write out: its name or ID"`
 	Raw     bool   `json:"raw,omitempty" jsonschema:"Answer the .ips text as the device wrote it: a JSON header line, then the JSON body"`
 	Save    string `json:"save,omitempty" jsonschema:"Save all of it to this file on this computer, .crash for a crash, in place of answering it"`
+	// NamesFrom is asked for by the answer.
+	NamesFrom string `json:"namesFrom,omitempty" jsonschema:"The bundle ID of an app signed for development, to read the names of the system's functions with that the report lacks (???): it is started, held at its first instruction and ended, for up to a minute or two. The names are kept for later reports"`
 }
 
 func (s *Server) addDeviceTools(server *mcp.Server) {
@@ -103,7 +105,7 @@ func (s *Server) addDeviceTools(server *mcp.Server) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "crash_report",
 		Title:       "Read a crash report",
-		Description: "Read a report as Xcode shows it, with what its codes mean before it: the exception, the termination, what the libraries said, and the stacks with every frame named: by the device, by the names of the system's libraries kept here, and, with file and line and the functions that were inlined, by the builds registered with the symbols tool. Reports of hangs, memory, processor and disk use and panics are written out too. With file it reads one that is on this computer, from TestFlight, App Store Connect, a user or MetricKit, and names it the same way",
+		Description: "Read a report as Xcode shows it, with what its codes mean before it: the exception, the termination, what the libraries said, and the stacks with every frame named: by the device, by the names of the system's libraries kept here, and, with file and line and the functions that were inlined, by the builds registered with the symbols tool. Reports of hangs, memory, processor and disk use and panics are written out too. With file it reads one that is on this computer, from TestFlight, App Store Connect, a user or MetricKit, and names it the same way. When it says that functions of the system's have no name here, ask again with namesFrom",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 	}, s.crashReport)
 	mcp.AddTool(server, &mcp.Tool{

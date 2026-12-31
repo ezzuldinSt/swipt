@@ -18,6 +18,15 @@ type Names struct {
 	InCache func(cacheUUID string, offset uint64) (uuid, path string, inLibrary uint64, found bool)
 	// Demangle answers what the source calls functions, one for each name.
 	Demangle func(names []string) []string
+	// Lacks is told of each address that nothing named: how far it is in the binary, or in the shared
+	// cache, of a UUID.
+	Lacks func(uuid string, offset uint64)
+}
+
+func (n Names) lacks(uuid string, offset uint64) {
+	if n.Lacks != nil && uuid != "" {
+		n.Lacks(strings.ToUpper(uuid), offset)
+	}
 }
 
 // Place is a function that an address is in.
@@ -119,6 +128,7 @@ func (n Names) Stack(calls []Call) []NamedCall {
 	for index, call := range calls {
 		places := n.at(call.UUID, call.Offset, index > 0)
 		if len(places) == 0 {
+			n.lacks(call.UUID, call.Offset)
 			places = []Place{{}}
 		}
 		for _, place := range places {

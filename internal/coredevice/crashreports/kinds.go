@@ -370,6 +370,9 @@ func (s *stackshot) process(out *strings.Builder, process shotProcess, images []
 						one.places = options.Names.at(uuid, inside, depth > 0)
 					}
 				}
+				if len(one.places) == 0 {
+					options.Names.lacks(image.uuid, offset)
+				}
 			}
 			for place := range one.places {
 				all = append(all, &one.places[place])

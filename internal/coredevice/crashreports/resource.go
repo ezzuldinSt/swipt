@@ -63,6 +63,7 @@ func nameSamples(text string, names Names) (named string, count, unnamed int) {
 		}
 		places := names.at(images[found[2]], offset, returns)
 		if len(places) == 0 {
+			names.lacks(images[found[2]], offset)
 			continue
 		}
 		frames = append(frames, &frame{line: index, before: found[1], behind: found[4], image: found[2], offset: offset, places: places})

@@ -3,6 +3,7 @@ package console
 import (
 	"context"
 	_ "embed"
+	"errors"
 	"html/template"
 	"io"
 	"net/http"
@@ -105,7 +106,9 @@ type reportLine struct {
 }
 
 type reportAnswer struct {
-	Text  string `json:"text,omitempty"`
+	Text string `json:"text,omitempty"`
+	// Lacks tells that functions of the system's have no name here.
+	Lacks string `json:"lacks,omitempty"`
 	Error string `json:"error,omitempty"`
 }
 
@@ -113,6 +116,9 @@ func (c *console) serveDevice(w http.ResponseWriter, r *http.Request, name strin
 	switch name {
 	case "file":
 		c.serveReportFile(w, r)
+		return
+	case "names":
+		c.serveNamedReport(w, r)
 		return
 	case "diagnostics":
 		c.serveDiagnostics(w, r)
@@ -159,8 +165,11 @@ func (c *console) serveDevice(w http.ResponseWriter, r *http.Request, name strin
 		writeJSON(w, http.StatusOK, answer)
 	case "report":
 		query := r.URL.Query()
-		text, err := c.options.Developer.ReportText(ctx, query.Get("name"), crashreports.ReadOptions{Short: query.Get("full") == "", Process: query.Get("process")})
-		answer := reportAnswer{Text: text}
+		var answer reportAnswer
+		data, err := c.options.Developer.ReadReport(ctx, query.Get("name"))
+		if err == nil {
+			answer.Text, answer.Lacks, err = c.options.Developer.NamedReport(ctx, data, false, reportOptions(r), "")
+		}
 		if err != nil {
 			answer.Error = err.Error()
 		}
@@ -187,14 +196,54 @@ func (c *console) serveReportFile(w http.ResponseWriter, r *http.Request) {
 	var answer reportAnswer
 	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, reportFileMost))
 	if err == nil {
-		query := r.URL.Query()
-		answer.Text, err = c.options.Developer.ReportFile(data, crashreports.ReadOptions{Short: query.Get("full") == "", Process: query.Get("process")})
+		answer.Text, answer.Lacks, err = c.options.Developer.NamedReport(r.Context(), data, true, reportOptions(r), "")
 	}
 	if err != nil {
 		answer.Error = err.Error()
 	}
 	writeJSON(w, http.StatusOK, answer)
 }
+
+func reportOptions(r *http.Request) crashreports.ReadOptions {
+	query := r.URL.Query()
+	return crashreports.ReadOptions{Short: query.Get("full") == "", Process: query.Get("process")}
+}
+
+// serveNamedReport writes out a report of the device's, or the one that is sent, after the names it lacks
+// were read from the device, for which an app is started.
+func (c *console) serveNamedReport(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "names are read with POST", http.StatusMethodNotAllowed)
+		return
+	}
+	if !sameOrigin(r) {
+		http.Error(w, "another page may not have apps started here", http.StatusForbidden)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), namesWithin)
+	defer cancel()
+	var answer reportAnswer
+	name, bundle := r.URL.Query().Get("name"), strings.TrimSpace(r.URL.Query().Get("bundle"))
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, reportFileMost))
+	if err == nil && name != "" {
+		data, err = c.options.Developer.ReadReport(ctx, name)
+	}
+	switch {
+	case err != nil:
+	case bundle == "":
+		err = errors.New("name an app that is signed for development")
+	default:
+		answer.Text, answer.Lacks, err = c.options.Developer.NamedReport(ctx, data, name == "", reportOptions(r), bundle)
+	}
+	if err != nil {
+		answer.Error = err.Error()
+	}
+	writeJSON(w, http.StatusOK, answer)
+}
+
+// namesWithin is how long the names of a report's libraries may take.
+const namesWithin = 6 * time.Minute
 
 // serveDiagnostics asks an app for what MetricKit has of it, for which the app is started.
 func (c *console) serveDiagnostics(w http.ResponseWriter, r *http.Request) {

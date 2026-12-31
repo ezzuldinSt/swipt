@@ -544,23 +544,30 @@ func (s *Server) crashReport(ctx context.Context, _ *mcp.CallToolRequest, input 
 			return nil, nil, err
 		}
 	}
-	text := string(data)
+	text, note := string(data), ""
+	options := crashreports.ReadOptions{Process: input.Process, Short: !input.Full && input.Save == ""}
 	if input.File != "" {
 		developer, err := s.developer()
 		if err != nil {
 			return nil, nil, err
 		}
-		if text, err = developer.ReportFile(data, crashreports.ReadOptions{Process: input.Process, Short: !input.Full && input.Save == ""}); err != nil {
+		if text, note, err = developer.NamedReport(ctx, data, true, options, input.NamesFrom); err != nil {
 			return nil, nil, err
 		}
 	} else if !input.Raw && s.options.Developer != nil {
-		written, err := s.options.Developer.Report(data, crashreports.ReadOptions{Process: input.Process, Short: !input.Full && input.Save == ""})
+		written, missing, err := s.options.Developer.NamedReport(ctx, data, false, options, input.NamesFrom)
 		if err != nil && ctx.Err() != nil {
 			return nil, nil, err
 		}
 		if err == nil {
-			text = written
+			text, note = written, missing
 		}
+	}
+	if note != "" && input.NamesFrom == "" {
+		note += ": ask again with namesFrom, the bundle ID of an app signed for development, to have them read from the device"
+	}
+	if note != "" {
+		note += "\n"
 	}
 	if input.Save != "" {
 		if _, err := os.Stat(input.Save); err == nil {
@@ -571,11 +578,11 @@ func (s *Server) crashReport(ctx context.Context, _ *mcp.CallToolRequest, input 
 		if err = os.WriteFile(input.Save, []byte(text), 0o600); err != nil {
 			return nil, nil, err
 		}
-		return textResult("saved " + input.Name + " as " + input.Save), nil, nil
+		return textResult(note + "saved " + input.Name + " as " + input.Save), nil, nil
 	}
 	if len(text) > outputBytes {
 		cut := strings.ToValidUTF8(text[:outputBytes], "")
 		text = cut + fmt.Sprintf("\n… %d KB more: save it to a file, or name a process", (len(text)-len(cut))>>10)
 	}
-	return textResult(text), nil, nil
+	return textResult(note + text), nil, nil
 }

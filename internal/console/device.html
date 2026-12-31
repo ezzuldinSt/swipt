@@ -122,6 +122,10 @@
     <button id="open" title="A .ips or .crash file, as TestFlight and App Store Connect give out, or MetricKit's JSON. It can also be dropped on this page.">Open a file…</button>
     <input type="file" id="file" accept=".ips,.crash,.json,.txt,.log" hidden>
     <span class="gap"></span>
+    <span id="lacking" hidden>
+      <input type="text" id="namesfrom" placeholder="Bundle ID of a development app" spellcheck="false" size="28" title="An app signed for development. It is started, held before it does anything, and ended.">
+      <button id="names" title="Read the names of the system's functions that this report lacks (???) from the device. It takes up to a minute or two, and they are kept for later reports.">Name the ???</button>
+    </span>
     <label class="check"><input type="checkbox" id="full">Whole report</label>
     <button id="logof" title="What the process logged in the half minute before" disabled>Log before it</button>
     <button id="copy" title="Copy the report's text" disabled>Copy</button>
@@ -329,22 +333,33 @@
     chosen = { name: file.name, file };
     showReport();
   };
-  const showReport = async () => {
+  const showReport = async (bundle) => {
     const { name, file, text } = chosen;
-    reportText.textContent = "Reading " + name + "…";
+    reportText.textContent = bundle ? "Starting " + bundle + " to read the missing names from the device. This takes up to a minute or two…" : "Reading " + name + "…";
+    element("lacking").hidden = true;
     element("copy").disabled = element("logof").disabled = true;
     try {
       const full = element("full").checked;
-      const answer = text ? { text } : file ? await ask("file", { full }, file) : await ask("report", { name, full });
+      const answer = text ? { text } : bundle ? await ask("names", { full, bundle, name: file ? "" : name }, file || "x")
+        : file ? await ask("file", { full }, file) : await ask("report", { name, full });
       if (chosen.name !== name || chosen.file !== file) return;
       reportText.textContent = answer.error || answer.text;
       reportText.parentElement.scrollTop = 0;
       element("copy").disabled = !!answer.error;
       element("logof").disabled = !chosen.date;
-      say(name);
+      element("lacking").hidden = !answer.lacks;
+      say(name + (answer.lacks ? ". " + answer.lacks[0].toUpperCase() + answer.lacks.slice(1) + "." : ""), !!bundle && !!answer.lacks);
     } catch (error) {
       say(String(error.message || error), true);
     }
+  };
+  const kept = (key, value) => { try { return value === undefined ? localStorage.getItem(key) || "" : localStorage.setItem(key, value); } catch { return ""; } };
+  element("namesfrom").value = kept("swipt-names-from");
+  element("names").onclick = () => {
+    const bundle = element("namesfrom").value.trim();
+    if (!bundle) { element("namesfrom").focus(); say("Name an app that is signed for development first.", true); return; }
+    kept("swipt-names-from", bundle);
+    showReport(bundle);
   };
   const listReports = () => {
     const kind = element("kind").value, of = element("of").value.trim().toLowerCase();
