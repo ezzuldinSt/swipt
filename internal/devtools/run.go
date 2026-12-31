@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	E "github.com/sagernet/sing/common/exceptions"
@@ -179,6 +180,8 @@ type Run struct {
 	outputDone chan struct{}
 	// stopping tells that Stop is ending the process.
 	stopping bool
+	// launching tells that the device was asked for the process and has not answered.
+	launching atomic.Bool
 
 	access sync.Mutex
 	ended  bool
@@ -240,6 +243,45 @@ func (m *Manager) newRun(bundle string) (*Run, error) {
 	return run, nil
 }
 
+// launchWait is how long the device may take to answer a launch, which it mostly does within two seconds.
+const launchWait = 45 * time.Second
+
+// errUnanswered is told of a launch without an answer. The device keeps one waiting while an earlier
+// process of the app is held stopped. When several wait it starts the app once for all of them, and from
+// then on answers each launch with the one before, until a process of the app is ended with no launch
+// waiting (iOS 27.0.1).
+var errUnanswered = E.New("the device does not answer the launch. An earlier process of the app may be held by a debugger of another program: end that first. What this launch left is ended: try again")
+
+// earlier are the runs of an app that have not ended.
+func (m *Manager) earlier(bundle string) []*Run {
+	var runs []*Run
+	for _, run := range m.Runs() {
+		if strings.EqualFold(run.Bundle, bundle) && !run.Ended() {
+			runs = append(runs, run)
+		}
+	}
+	return runs
+}
+
+// clearWait is how long ending what a launch left may take.
+const clearWait = 10 * time.Second
+
+// clearLaunch ends the process of a launch that the device did not answer.
+func (r *Run) clearLaunch(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), clearWait)
+	defer cancel()
+	if pid, err := processOf(ctx, r, r.Bundle); err == nil && pid != 0 {
+		_ = apps.Kill(ctx, r.device, pid)
+	}
+}
+
+// answered launches an app, and gives up when no answer comes.
+func answered(ctx context.Context, wait time.Duration, launch func(ctx context.Context) (uint64, error)) (uint64, error) {
+	ctx, cancel := context.WithTimeoutCause(ctx, wait, errUnanswered)
+	defer cancel()
+	return launch(ctx)
+}
+
 // Start launches an app and gathers its events. An app of that bundle that runs already
 // is ended first, so the new process has the run's standard streams.
 func (m *Manager) Start(ctx context.Context, options StartOptions) (*Run, error) {
@@ -249,6 +291,15 @@ func (m *Manager) Start(ctx context.Context, options StartOptions) (*Run, error)
 	least, err := logLevel(options.LogLevel)
 	if err != nil {
 		return nil, err
+	}
+	// The device would end an earlier process itself, but not one that a debugger here holds.
+	for _, run := range m.earlier(options.Bundle) {
+		if run.launching.Load() {
+			return nil, E.New(options.Bundle, " is being launched already: wait for that, or for it to fail")
+		}
+		if err = run.Stop(ctx); err != nil {
+			return nil, E.Cause(err, "end run ", run.ID, " of ", options.Bundle, " before it is launched again")
+		}
 	}
 	run, err := m.newRun(options.Bundle)
 	if err != nil {
@@ -270,11 +321,18 @@ func (m *Manager) Start(ctx context.Context, options StartOptions) (*Run, error)
 	if environment[logRedirectPrefix] != run.entries {
 		run.entries = ""
 	}
-	pid, err := apps.LaunchWith(ctx, run.device, apps.LaunchOptions{
-		BundleID: options.Bundle, Arguments: options.Arguments, Environment: environment,
-		TerminateExisting: true, StartStopped: true, Stdio: stdio,
+	run.launching.Store(true)
+	defer run.launching.Store(false)
+	pid, err := answered(ctx, launchWait, func(ctx context.Context) (uint64, error) {
+		return apps.LaunchWith(ctx, run.device, apps.LaunchOptions{
+			BundleID: options.Bundle, Arguments: options.Arguments, Environment: environment,
+			TerminateExisting: true, StartStopped: true, Stdio: stdio,
+		})
 	})
 	if err != nil {
+		if errors.Is(err, errUnanswered) {
+			run.clearLaunch(ctx)
+		}
 		stdio.Close()
 		run.close()
 		m.forget(run)
@@ -874,7 +932,16 @@ func (r *Run) Stop(ctx context.Context) error {
 	// the run tells that it was ended.
 	r.access.Lock()
 	r.stopping = true
+	l := r.lldb
 	r.access.Unlock()
+	if l != nil {
+		// A process that LLDB holds stopped dies only when LLDB lets go of it. A launch of the app until
+		// then waits on the device behind it: see errUnanswered.
+		l.end(true)
+		if r.awaitEnd(ctx, letGoWait) {
+			return nil
+		}
+	}
 	if r.debug != nil {
 		if err := r.debugKill(ctx); err == nil {
 			r.finish("ended by request")
@@ -886,6 +953,23 @@ func (r *Run) Stop(ctx context.Context) error {
 	}
 	r.finish("ended by request")
 	return nil
+}
+
+// letGoWait is how long the device may take to tell that a process has ended that LLDB let go of.
+const letGoWait = 3 * time.Second
+
+// awaitEnd waits for the run to end, and tells whether it has.
+func (r *Run) awaitEnd(ctx context.Context, wait time.Duration) bool {
+	ctx, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	for !r.Ended() {
+		select {
+		case <-ctx.Done():
+			return r.Ended()
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	return true
 }
 
 // close lets go of the device; the events stay readable.
