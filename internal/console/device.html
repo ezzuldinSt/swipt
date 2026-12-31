@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Swipt device</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f5f5f4; --panel: #ffffff; --fg: #262626; --muted: #6f6f6d; --edge: #d9d9d5; --accent: #2f6fd6;
+    --error: #b33a2e; --fault: #8f1d13; --field: #ffffff; --hover: #ecece9; --chosen: #dfe8f8; --signpost: #7a3fb8;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #181818; --panel: #1f1f1f; --fg: #e6e6e6; --muted: #969696; --edge: #353535; --accent: #6ea8fe;
+      --error: #f08a7e; --fault: #ff6b5b; --field: #262626; --hover: #2c2c2c; --chosen: #2b3a52; --signpost: #c39cf0;
+    }
+  }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font: 12px system-ui, sans-serif; }
+  body { display: flex; flex-direction: column; overflow: hidden; }
+  [hidden] { display: none !important; }
+  header, .bar { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 10px; border-bottom: 1px solid var(--edge); }
+  .bar { padding: 6px 10px; }
+  .gap { flex: 1; }
+  .group { display: inline-flex; border: 1px solid var(--edge); border-radius: 8px; overflow: hidden; }
+  button { height: 26px; margin: 0; padding: 0 10px; font: inherit; color: var(--fg); background: var(--panel); border: 1px solid var(--edge); border-radius: 8px; cursor: pointer; }
+  .group button { border: none; border-left: 1px solid var(--edge); border-radius: 0; }
+  .group button:first-child { border-left: none; }
+  button:hover:not(:disabled) { background: var(--hover); }
+  button:disabled { color: var(--muted); cursor: default; }
+  button.on { color: var(--accent); font-weight: 600; }
+  button:focus-visible, input:focus-visible, select:focus-visible, .row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  input[type=text], select { height: 26px; box-sizing: border-box; padding: 0 8px; font: inherit; color: var(--fg); background: var(--field); border: 1px solid var(--edge); border-radius: 8px; min-width: 0; }
+  label.check { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); }
+  main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  .list { flex: 3; min-height: 0; overflow: auto; }
+  .detail { flex: 1; min-height: 90px; overflow: auto; border-top: 1px solid var(--edge); background: var(--panel); }
+  .mono, .detail pre { font: 11.5px ui-monospace, "Cascadia Mono", Consolas, Menlo, monospace; line-height: 1.45; }
+  .mono .empty { font: 12px system-ui, sans-serif; }
+  .row { display: grid; gap: 10px; padding: 1px 10px; border-left: 3px solid transparent; cursor: default; }
+  .row:hover { background: var(--hover); }
+  .row.chosen { background: var(--chosen); }
+  .row > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #entries .row { grid-template-columns: 92px minmax(90px, 160px) minmax(80px, 200px) minmax(0, 1fr); }
+  #entries .row > span:nth-child(-n+3) { color: var(--muted); }
+  #entries .debug, #entries .info { color: var(--muted); }
+  #entries .error { border-left-color: var(--error); } #entries .error > span:last-child { color: var(--error); }
+  #entries .fault { border-left-color: var(--fault); } #entries .fault > span:last-child { color: var(--fault); font-weight: 600; }
+  #entries .signpost > span:last-child, #entries .activity > span:last-child { color: var(--signpost); }
+  #found .row { grid-template-columns: 130px 80px minmax(110px, 220px) minmax(60px, 120px) minmax(0, 1fr); padding: 3px 10px; }
+  #found .row > span:nth-child(1), #found .row > span:nth-child(4) { color: var(--muted); }
+  .empty { padding: 24px 10px; color: var(--muted); }
+  .detail pre { margin: 0; padding: 8px 10px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .about { display: flex; flex-wrap: wrap; gap: 4px 16px; padding: 8px 10px 0; color: var(--muted); }
+  .about b { font-weight: 500; color: var(--fg); }
+  #reports .list { flex: 1; } #reports .detail { flex: 2; }
+  #report pre { white-space: pre; }
+  #note { flex: none; padding: 4px 10px; min-height: 16px; border-top: 1px solid var(--edge); color: var(--muted); }
+  #note.error { color: var(--error); }
+  @media (max-width: 720px) {
+    #entries .row { grid-template-columns: 62px minmax(0, 1fr); }
+    #entries .row > span:nth-child(3) { display: none; }
+    #entries .row > span:nth-child(4) { grid-column: 1 / -1; white-space: normal; overflow-wrap: anywhere; }
+    #found .row { grid-template-columns: 130px minmax(0, 1fr); }
+    #found .row > span:nth-child(4) { display: none; } #found .row > span:nth-child(5) { grid-column: 1 / -1; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <button id="back" title="The apps that were run">Console</button>
+  <span class="group" role="tablist">
+    <button id="tab-log" role="tab" class="on" title="What the device logged before now">Log</button>
+    <button id="tab-reports" role="tab" title="Crashes, hangs, memory that ran out, panics">Reports</button>
+  </span>
+  <span class="gap"></span>
+  <span id="now"></span>
+</header>
+<main id="log">
+  <div class="bar">
+    <label class="check">Last <select id="last">
+      <option value="30">30 seconds</option><option value="60">minute</option><option value="300" selected>5 minutes</option><option value="1800">30 minutes</option><option value="7200">2 hours</option><option value="43200">12 hours</option>
+    </select></label>
+    <span id="before" hidden></span>
+    <select id="level" title="The least severe level"><option value="">All levels</option><option value="info">Info and up</option><option value="default">Default and up</option><option value="error" selected>Errors and faults</option><option value="fault">Faults</option></select>
+    <input type="text" id="process" placeholder="Process or bundle identifier" spellcheck="false" size="24">
+    <input type="text" id="subsystem" placeholder="Subsystem" spellcheck="false" size="20">
+    <input type="text" id="contains" placeholder="Text" spellcheck="false" size="16">
+    <label class="check"><input type="checkbox" id="activities">Activities</label>
+    <label class="check"><input type="checkbox" id="signposts">Signposts</label>
+    <button id="read" title="Read the device's log">Read</button>
+  </div>
+  <div class="list mono" id="entries"><div class="empty">The device keeps some hours of what it logs. Choose how far back to look, and read it.</div></div>
+  <div class="detail" id="entry" hidden><div class="about"></div><pre></pre></div>
+</main>
+<main id="reports" hidden>
+  <div class="bar">
+    <select id="kind" title="Kinds of reports"><option value="">All kinds</option></select>
+    <input type="text" id="of" placeholder="Process" spellcheck="false" size="20">
+    <button id="reload">Reload</button>
+    <span class="gap"></span>
+    <label class="check"><input type="checkbox" id="full">Whole report</label>
+    <button id="logof" title="What the process logged in the half minute before" disabled>Log before it</button>
+    <button id="copy" title="Copy the report's text" disabled>Copy</button>
+  </div>
+  <div class="list" id="found"><div class="empty">Reading the reports…</div></div>
+  <div class="detail" id="report"><pre></pre></div>
+</main>
+<div id="note" role="status"></div>
+<script>
+(() => {
+  const token = {{.Token}}, base = {{.Base}}, consoleBase = {{.Console}};
+  const query = "token=" + encodeURIComponent(token);
+  const element = (id) => document.getElementById(id);
+  const say = (text, isError) => { element("note").textContent = text || ""; element("note").classList.toggle("error", !!isError); };
+  const ask = async (name, values) => {
+    const parts = Object.entries(values || {}).filter(([, value]) => value !== "" && value !== false && value !== undefined).map(([key, value]) => key + "=" + encodeURIComponent(value === true ? "1" : value));
+    const response = await fetch(base + name + "?" + [query, ...parts].join("&"));
+    if (!response.ok) throw new Error(await response.text());
+    return response.json();
+  };
+  const cell = (text, title) => {
+    const span = document.createElement("span");
+    span.textContent = text || "";
+    if (title || text) span.title = title || text;
+    return span;
+  };
+  const empty = (text) => { const box = document.createElement("div"); box.className = "empty"; box.textContent = text; return box; };
+  // Rows are chosen with a click or the arrow keys.
+  const choose = (list, row, open) => {
+    list.querySelector(".chosen")?.classList.remove("chosen");
+    row.classList.add("chosen");
+    row.focus({ preventScroll: true });
+    row.scrollIntoView({ block: "nearest" });
+    open();
+  };
+  const keys = (list) => list.addEventListener("keydown", (event) => {
+    const step = { ArrowDown: "nextElementSibling", ArrowUp: "previousElementSibling" }[event.key];
+    const next = step && list.querySelector(".chosen")?.[step];
+    if (next?.onclick) { event.preventDefault(); next.onclick(); }
+  });
+
+  const tab = (name) => {
+    for (const each of ["log", "reports"]) {
+      element(each).hidden = each !== name;
+      element("tab-" + each).classList.toggle("on", each === name);
+    }
+    if (name === "reports" && !reports) readReports();
+  };
+  element("tab-log").onclick = () => tab("log");
+  element("tab-reports").onclick = () => tab("reports");
+  element("back").onclick = () => { location.href = consoleBase + "?" + query; };
+
+  // The log.
+  const entries = element("entries"), entryView = element("entry");
+  let about = ""; // the report whose log is shown, in place of the last minutes
+  const showEntry = (entry) => {
+    entryView.hidden = false;
+    const known = [["Time", entry.time], ["Process", entry.process + " [" + entry.pid + "]"], ["Level", entry.level || entry.kind], ["Subsystem", entry.subsystem], ["Category", entry.category],
+      ["Library", entry.library], ["Thread", entry.thread], ["Activity", entry.activity], ["Source", entry.place]];
+    entryView.querySelector(".about").replaceChildren(...known.filter(([, value]) => value).map(([name, value]) => {
+      const part = document.createElement("span");
+      const bold = document.createElement("b");
+      bold.textContent = value;
+      part.append(name + " ", bold);
+      return part;
+    }));
+    entryView.querySelector("pre").textContent = entry.text;
+  };
+  const readLog = async () => {
+    element("read").disabled = true;
+    entryView.hidden = true;
+    entries.replaceChildren(empty("Reading the device's log… The further back, the longer it takes; the first time also fetches the texts of the system's entries."));
+    say("");
+    const started = performance.now();
+    try {
+      const answer = await ask("log", {
+        last: about ? 30 : element("last").value, report: about, level: element("level").value, process: element("process").value.trim(), subsystem: element("subsystem").value.trim(),
+        contains: element("contains").value.trim(), activities: element("activities").checked, signposts: element("signposts").checked,
+      });
+      if (answer.error) { entries.replaceChildren(empty("The log could not be read.")); say(answer.error, true); return; }
+      entries.replaceChildren(...answer.entries.map((entry) => {
+        const row = document.createElement("div");
+        row.className = "row " + (entry.kind === "log" ? entry.level : entry.kind);
+        row.tabIndex = -1;
+        row.append(cell(entry.time.slice(11, 23), entry.time), cell(entry.process + " [" + entry.pid + "]"), cell([entry.subsystem, entry.category].filter(Boolean).join(":")), cell(entry.text.split("\n")[0], entry.place || " "));
+        row.onclick = () => choose(entries, row, () => showEntry(entry));
+        return row;
+      }));
+      if (!answer.entries.length) entries.append(empty("No such entries." + (answer.from ? " The device has its log since " + answer.from + " only." : "")));
+      entries.scrollTop = entries.scrollHeight;
+      element("now").textContent = "On the device it was " + answer.now.slice(11);
+      say(answer.entries.length + (answer.left ? " entries, the newest; there were more" : " entries") + ", in " + ((performance.now() - started) / 1000).toFixed(1) + " s" + (answer.from ? "; the device has its log since " + answer.from : "") + (answer.unread ? "; a part could not be read: " + answer.unread : ""), !!answer.unread);
+    } catch (error) {
+      entries.replaceChildren(empty("The log could not be read."));
+      say(String(error.message || error), true);
+    } finally {
+      element("read").disabled = false;
+    }
+  };
+  const setAbout = (name) => {
+    about = name;
+    element("before").hidden = !name;
+    element("before").textContent = name ? "the 30 s before " + name : "";
+    element("last").parentElement.hidden = !!name;
+  };
+  element("before").onclick = () => setAbout("");
+  element("before").title = "Click to look at the last minutes again";
+  element("before").style.cursor = "pointer";
+  element("read").onclick = readLog;
+  for (const id of ["process", "subsystem", "contains"]) element(id).onkeydown = (event) => { if (event.key === "Enter") readLog(); };
+  keys(entries);
+
+  // The reports.
+  const found = element("found"), reportText = element("report").querySelector("pre");
+  let reports = null, chosen = null;
+  const showReport = async () => {
+    const name = chosen.name;
+    reportText.textContent = "Reading " + name + "…";
+    element("copy").disabled = element("logof").disabled = true;
+    try {
+      const answer = await ask("report", { name, full: element("full").checked });
+      if (chosen.name !== name) return;
+      reportText.textContent = answer.error || answer.text;
+      reportText.parentElement.scrollTop = 0;
+      element("copy").disabled = !!answer.error;
+      element("logof").disabled = !chosen.date;
+      say(name);
+    } catch (error) {
+      say(String(error.message || error), true);
+    }
+  };
+  const listReports = () => {
+    const kind = element("kind").value, of = element("of").value.trim().toLowerCase();
+    const shown = reports.filter((report) => (!kind || report.kind === kind) && (!of || report.process.toLowerCase().includes(of)));
+    found.replaceChildren(...shown.map((report) => {
+      const row = document.createElement("div");
+      row.className = "row" + (chosen && chosen.name === report.name ? " chosen" : "");
+      row.tabIndex = -1;
+      row.append(cell(report.date), cell(report.kind), cell(report.process), cell(report.version), cell(report.what, report.name));
+      row.onclick = () => choose(found, row, () => { chosen = report; showReport(); });
+      return row;
+    }));
+    if (!shown.length) found.append(empty(reports.length ? "No such reports." : "The device has no reports."));
+    say(shown.length + " of " + reports.length + " reports");
+  };
+  const readReports = async () => {
+    say("Reading the reports…");
+    try {
+      const answer = await ask("reports");
+      if (answer.error) { say(answer.error, true); reports = null; found.replaceChildren(empty(answer.error)); return; }
+      reports = answer.reports;
+      const kinds = [...new Set(reports.map((report) => report.kind))].sort(), before = element("kind").value;
+      element("kind").replaceChildren(new Option("All kinds", ""), ...kinds.map((kind) => new Option(kind + " (" + reports.filter((report) => report.kind === kind).length + ")", kind)));
+      element("kind").value = kinds.includes(before) ? before : "";
+      listReports();
+    } catch (error) {
+      say(String(error.message || error), true);
+    }
+  };
+  element("kind").onchange = listReports;
+  element("of").oninput = () => { if (reports) listReports(); };
+  element("reload").onclick = readReports;
+  element("full").onchange = () => { if (chosen) showReport(); };
+  element("copy").onclick = async () => {
+    try { await navigator.clipboard.writeText(reportText.textContent); say("Copied."); } catch (error) { say("The browser did not allow copying.", true); }
+  };
+  element("logof").onclick = () => {
+    setAbout(chosen.name);
+    element("process").value = "";
+    element("level").value = "";
+    tab("log");
+    readLog();
+  };
+  keys(found);
+})();
+</script>
+</body>
+</html>

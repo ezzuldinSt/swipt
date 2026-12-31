@@ -35,6 +35,8 @@ type Event struct {
 	Level  string `json:"level,omitempty"`
 	Source string `json:"source,omitempty"`
 	Text   string `json:"text"`
+	// Log is what else is known of a log entry.
+	Log *Log `json:"log,omitempty"`
 }
 
 // Line writes the event as a console shows it.
@@ -44,15 +46,31 @@ func (e Event) Line() string {
 	case KindOutput:
 		return stamp + "  " + e.Text
 	case KindLog:
-		line := stamp + "  <" + e.Level + ">"
-		if e.Source != "" {
-			line += " [" + e.Source + "]"
-		}
-		return line + " " + e.Text
+		return stamp + "  " + e.LogText()
 	case KindStop, KindCrash:
 		return stamp + "  ** " + strings.ReplaceAll(strings.TrimRight(e.Text, "\n"), "\n", "\n                ")
 	}
 	return stamp + "  ** " + e.Text
+}
+
+// LogText writes a log entry in a line: its level, whom it is of, what it says and where in the
+// app's source it was logged.
+func (e Event) LogText() string {
+	level := e.Level
+	if e.Log != nil && e.Log.Issue {
+		level = "runtime issue"
+	}
+	line := "<" + level + "> "
+	if e.Source != "" {
+		line += "[" + e.Source + "] "
+	}
+	line += e.Text
+	if e.Log != nil {
+		if place := e.Log.Place(); place != "" {
+			line += "  (" + place + ")"
+		}
+	}
+	return line
 }
 
 // eventLimit is how many events a run keeps; older ones are dropped.
@@ -156,14 +174,16 @@ type lineSplitter struct {
 	access  sync.Mutex
 	pending []byte
 	emit    func(line string)
-	timer   *time.Timer
+	// idle is asked after a moment without a line's end whether what is there of it is to wait on.
+	idle  func(partial string) (wait bool)
+	timer *time.Timer
 }
 
 // partialWait is how long an unfinished line waits for its end.
 const partialWait = 250 * time.Millisecond
 
 // lineLimit is the longest line kept whole.
-const lineLimit = 16 << 10
+const lineLimit = 256 << 10
 
 func newLineSplitter(emit func(line string)) *lineSplitter {
 	return &lineSplitter{emit: emit}
@@ -195,14 +215,18 @@ func (s *lineSplitter) write(data []byte) {
 		s.timer.Stop()
 		s.timer = nil
 	}
-	if len(s.pending) > 0 {
-		s.timer = time.AfterFunc(partialWait, s.flush)
+	if len(s.pending) > 0 || s.idle != nil {
+		s.timer = time.AfterFunc(partialWait, func() { s.flush(false) })
 	}
 }
 
-func (s *lineSplitter) flush() {
+// flush gives out what is there of a line. At the end of the stream nothing is waited for.
+func (s *lineSplitter) flush(ended bool) {
 	s.access.Lock()
 	defer s.access.Unlock()
+	if s.idle != nil && s.idle(string(s.pending)) && !ended {
+		return
+	}
 	if len(s.pending) > 0 {
 		s.emit(strings.TrimRight(string(s.pending), "\r"))
 		s.pending = s.pending[:0]

@@ -441,11 +441,7 @@ func (e *editor) follow(run *Run) {
 			case KindOutput:
 				e.tell("stdout", event.Text)
 			case KindLog:
-				line := "<" + event.Level + "> "
-				if event.Source != "" {
-					line += "[" + event.Source + "] "
-				}
-				e.tell("stdout", line+event.Text)
+				e.tell("stdout", event.LogText())
 			case KindCrash:
 				e.tell("stderr", event.Text)
 			case KindState:

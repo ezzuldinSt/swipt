@@ -10,7 +10,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -18,7 +17,6 @@ import (
 	"github.com/swipt-automation/swipt/internal/coredevice/afc"
 	"github.com/swipt-automation/swipt/internal/coredevice/crashreports"
 	"github.com/swipt-automation/swipt/internal/coredevice/housearrest"
-	"github.com/swipt-automation/swipt/internal/coredevice/ostrace"
 	"github.com/swipt-automation/swipt/internal/device"
 
 	"github.com/nekohasekai/go-sdk/mcp"
@@ -40,12 +38,24 @@ type logsInput struct {
 	Subsystem  string  `json:"subsystem,omitempty" jsonschema:"Only this os_log subsystem"`
 	Category   string  `json:"category,omitempty" jsonschema:"Only this os_log category"`
 	Level      string  `json:"level,omitempty" jsonschema:"The least severe level to include: debug (the default), info, default, error or fault"`
-	DurationMs float64 `json:"durationMs,omitempty" jsonschema:"How long to collect, in milliseconds (default 5000, at most 120000)"`
-	Count      int     `json:"count,omitempty" jsonschema:"Stop once this many entries arrived (default 500)"`
+	Contains   string  `json:"contains,omitempty" jsonschema:"Only entries whose text contains this, without regard to case"`
+	Last       string  `json:"last,omitempty" jsonschema:"Read what was logged before now, this far back: 30s, 5m, 2h. The device keeps some hours; debug messages it does not keep"`
+	Since      string  `json:"since,omitempty" jsonschema:"Read what was logged from this time on, by the device's clock: 14:05, 14:05:30, 2026-11-09 14:05 or RFC 3339"`
+	Until      string  `json:"until,omitempty" jsonschema:"With since: only what was logged up to this time"`
+	Crash      string  `json:"crash,omitempty" jsonschema:"Read what the process of this crash report logged before it crashed, by the name crash_reports lists; last sets how far back (default 30s)"`
+	Activities bool    `json:"activities,omitempty" jsonschema:"Of the past log: the activities that were begun, too"`
+	Signposts  bool    `json:"signposts,omitempty" jsonschema:"Of the past log: the signposts, too"`
+	Details    bool    `json:"details,omitempty" jsonschema:"Tell each entry's thread, activity and library too"`
+	Save       string  `json:"save,omitempty" jsonschema:"With last or since: save the whole log from then on as this .logarchive folder on this computer, for Console or Instruments on a Mac, in place of answering entries"`
+	DurationMs float64 `json:"durationMs,omitempty" jsonschema:"Without last, since or crash: how long to listen, in milliseconds (default 5000, at most 120000)"`
+	Count      int     `json:"count,omitempty" jsonschema:"At most this many entries (default 500): the first when listening, the newest of the past log"`
 }
 
 type crashReportsInput struct {
 	Process string `json:"process,omitempty" jsonschema:"Only the reports of this process or bundle ID"`
+	Kind    string `json:"kind,omitempty" jsonschema:"Only this kind: crash, fault (the process went on), memory (ended as memory ran short), stackshot (a hang), cpu, disk, gpu, panic, restart; all when left out"`
+	Group   bool   `json:"group,omitempty" jsonschema:"Put the reports that tell of the same together, the most frequent first"`
+	Count   int    `json:"count,omitempty" jsonschema:"At most this many, the newest (default 100)"`
 }
 
 type crashReportInput struct {
@@ -53,28 +63,30 @@ type crashReportInput struct {
 }
 
 type crashReportReadInput struct {
-	Name       string `json:"name" jsonschema:"The report's file name, as crash_reports lists it"`
-	Raw        bool   `json:"raw,omitempty" jsonschema:"Answer the .ips text as the device wrote it: a JSON header line, then the JSON body"`
-	AllThreads bool   `json:"allThreads,omitempty" jsonschema:"Write every thread's stack, not only the crashed thread's"`
+	Name    string `json:"name" jsonschema:"The report's file name, as crash_reports lists it"`
+	Full    bool   `json:"full,omitempty" jsonschema:"Write all of it, as Xcode shows it: every thread's stack, the registers and the binaries; without it the crashed thread's stack alone"`
+	Process string `json:"process,omitempty" jsonschema:"In a report of many processes, as a stackshot or a memory report is, the one to write out: its name or ID"`
+	Raw     bool   `json:"raw,omitempty" jsonschema:"Answer the .ips text as the device wrote it: a JSON header line, then the JSON body"`
+	Save    string `json:"save,omitempty" jsonschema:"Save all of it to this file on this computer, .crash for a crash, in place of answering it"`
 }
 
 func (s *Server) addDeviceTools(server *mcp.Server) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "logs",
 		Title:       "Read the device's log",
-		Description: "Collect the unified log (NSLog and os_log lines) of the device, or of one process, for a while",
+		Description: "Read the unified log (os_log, Logger, NSLog) of the device or of one process: by listening for a while, or, with last, since or crash, what was logged before now, as Console and the log command do. The first look at the past takes longer, as the texts of the system's entries are fetched once",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 	}, s.logs)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "crash_reports",
 		Title:       "List the device's crash reports",
-		Description: "List the crash reports on the device, newest first: name, time, process, bundle ID, version, exception and termination",
+		Description: "List the reports on the device, newest first: crashes, hangs, memory that ran out, too much use of the processor or the disk, panics. Each with its name, kind, time, process, bundle ID, version, exception and termination",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 	}, s.crashReports)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "crash_report",
 		Title:       "Read a crash report",
-		Description: "Read a crash report as a crash log: the exception, the termination, and the crashed thread's stack with each frame named by the device's symbols or, for builds registered with the symbols tool, by this computer's, with file and line. A report that is not a crash, and raw, answer the .ips text",
+		Description: "Read a report as Xcode shows it, with what its codes mean before it: the exception, the termination, what the libraries said, and the stacks with every frame named: by the device, by the names of the system's libraries kept here, and, with file and line and the functions that were inlined, by the builds registered with the symbols tool. Reports of hangs, memory, processor and disk use and panics are written out too",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 	}, s.crashReport)
 	mcp.AddTool(server, &mcp.Tool{
@@ -106,48 +118,6 @@ func (s *Server) addDeviceTools(server *mcp.Server) {
 		Description: "Delete a crash report from the device",
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: new(true)},
 	}, s.deleteCrashReport)
-}
-
-func (s *Server) crashReports(ctx context.Context, _ *mcp.CallToolRequest, input crashReportsInput) (*mcp.CallToolResult, any, error) {
-	phone, err := s.phone()
-	if err != nil {
-		return nil, nil, err
-	}
-	reports, err := phone.CrashReports(ctx)
-	if err != nil {
-		return nil, nil, err
-	}
-	var lines []string
-	for _, report := range reports {
-		if input.Process != "" && !strings.EqualFold(report.Process, input.Process) && !strings.EqualFold(report.BundleID, input.Process) {
-			continue
-		}
-		lines = append(lines, crashreports.Describe(report))
-	}
-	if len(lines) == 0 {
-		return textResult("no crash reports"), nil, nil
-	}
-	return textResult(strings.Join(lines, "\n")), nil, nil
-}
-
-func (s *Server) crashReport(ctx context.Context, _ *mcp.CallToolRequest, input crashReportReadInput) (*mcp.CallToolResult, any, error) {
-	phone, err := s.phone()
-	if err != nil {
-		return nil, nil, err
-	}
-	if err = crashreports.CheckName(input.Name); err != nil {
-		return nil, nil, err
-	}
-	data, err := phone.CrashReport(ctx, input.Name)
-	if err != nil {
-		return nil, nil, err
-	}
-	if !input.Raw {
-		if text, rendered := s.renderCrash(data, input.AllThreads); rendered {
-			return textResult(text), nil, nil
-		}
-	}
-	return textResult(string(data)), nil, nil
 }
 
 func (s *Server) deleteCrashReport(ctx context.Context, _ *mcp.CallToolRequest, input crashReportInput) (*mcp.CallToolResult, any, error) {
@@ -363,82 +333,4 @@ func (s *Server) phone() (*device.Phone, error) {
 		return nil, E.New("this server has no device")
 	}
 	return s.options.Device.Phone(), nil
-}
-
-func (s *Server) logs(ctx context.Context, req *mcp.CallToolRequest, input logsInput) (*mcp.CallToolResult, any, error) {
-	phone, err := s.phone()
-	if err != nil {
-		return nil, nil, err
-	}
-	filter := device.LogFilter{Process: input.Process, Subsystem: input.Subsystem, Category: input.Category}
-	if input.PID < 0 {
-		return nil, nil, E.New("pid must be positive")
-	}
-	filter.PID = input.PID
-	if input.Level != "" {
-		level, known := ostrace.ParseLevel(input.Level)
-		if !known {
-			return nil, nil, E.New("unknown level ", strconv.Quote(input.Level), "; the levels are debug, info, default, error and fault")
-		}
-		filter.Least = &level
-	}
-	duration := logsDuration
-	if input.DurationMs != 0 {
-		if input.DurationMs < 0 || input.DurationMs > float64(logsLongest/time.Millisecond) {
-			return nil, nil, E.New("durationMs must be between 1 and ", logsLongest/time.Millisecond)
-		}
-		duration = time.Duration(input.DurationMs * float64(time.Millisecond))
-	}
-	count := logsCount
-	if input.Count != 0 {
-		if input.Count < 0 {
-			return nil, nil, E.New("count must be positive")
-		}
-		count = input.Count
-	}
-	return mcp.StartTaskFor(ctx, req, func(ctx context.Context, _ *mcp.ServerTask) (*mcp.CallToolResult, any, error) {
-		ctx, cancel := context.WithTimeout(ctx, duration)
-		defer cancel()
-		defer context.AfterFunc(s.ctx, cancel)()
-		var access sync.Mutex
-		var lines []string
-		err := phone.Logs(ctx, filter, func(entry ostrace.Entry) {
-			access.Lock()
-			defer access.Unlock()
-			if len(lines) >= count {
-				return
-			}
-			lines = append(lines, formatLogEntry(entry))
-			if len(lines) >= count {
-				cancel()
-			}
-		})
-		access.Lock()
-		defer access.Unlock()
-		if err != nil && ctx.Err() == nil {
-			return nil, nil, err
-		}
-		if len(lines) == 0 {
-			return textResult("no entries in " + duration.String()), nil, nil
-		}
-		return textResult(strings.Join(lines, "\n")), nil, nil
-	})
-}
-
-func formatLogEntry(entry ostrace.Entry) string {
-	var line strings.Builder
-	line.WriteString(entry.Time.Format("15:04:05.000"))
-	line.WriteString(" ")
-	line.WriteString(entry.Process)
-	line.WriteString("[")
-	line.WriteString(strconv.FormatUint(uint64(entry.PID), 10))
-	line.WriteString("] <")
-	line.WriteString(entry.Level.String())
-	line.WriteString(">")
-	if entry.Subsystem != "" || entry.Category != "" {
-		fmt.Fprintf(&line, " [%s:%s]", entry.Subsystem, entry.Category)
-	}
-	line.WriteString(" ")
-	line.WriteString(strings.ReplaceAll(entry.Message, "\n", "\n    "))
-	return line.String()
 }

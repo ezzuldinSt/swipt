@@ -3,8 +3,11 @@ package devtools
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
+	"math/rand/v2"
 	"net"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -44,6 +47,8 @@ type Manager struct {
 	Graphs string
 	// Captures is the folder captures of the GPU's work are saved in; empty makes none.
 	Captures string
+	// Logs is the folder the device's past log is read in; empty reads none.
+	Logs string
 	// dialDebugserver connects to the device's debugserver for a run.
 	dialDebugserver func(ctx context.Context, run *Run) (net.Conn, error)
 	logger          logger.ContextLogger
@@ -62,6 +67,12 @@ type Manager struct {
 	trace  *gputrace.Trace
 	// lldb runs LLDB for the sessions that use it.
 	lldb lldb.Host
+	// names are what names the frames of reports.
+	named sync.Once
+	names crashreports.Names
+	// past is the device's log as it was collected last.
+	reading sync.Mutex
+	past    *pastLog
 	// condition is what the device is made to act like.
 	conditioning sync.Mutex
 	condition    *heldCondition
@@ -92,6 +103,8 @@ func New(ctx context.Context, host Host, symbolsDirectory string, contextLogger 
 		m.SystemSymbols = filepath.Join(symbolsDirectory, systemSymbolsFolder)
 		m.Graphs = filepath.Join(filepath.Dir(symbolsDirectory), graphsFolder)
 		m.Captures = filepath.Join(filepath.Dir(symbolsDirectory), capturesFolder)
+		m.Logs = filepath.Join(filepath.Dir(symbolsDirectory), logsFolder)
+		forgetOldLogs(m.Logs)
 	}
 	return m
 }
@@ -107,14 +120,15 @@ type StartOptions struct {
 	Debug       bool
 	Breakpoints []string
 	// LogLevel is the least severe level of the unified log that is kept: debug, info,
-	// default, error or fault; default when empty. None keeps no log entries.
+	// default, error or fault; debug when empty, as in Xcode. None keeps no log entries.
 	LogLevel string
-	// SystemLog keeps the log entries of Apple's own subsystems too. Without it only their
-	// errors and faults are kept: the frameworks log a great deal as an app runs.
+	// SystemLog keeps all that Apple's own libraries log too. Without it only their errors and
+	// faults are kept: the frameworks log a great deal as an app runs.
 	SystemLog bool
-	// WithoutDiagnostics leaves out what a launch under a debugger has as in Xcode: the check
-	// that the interface is only used on the main thread, whose findings the app prints, and
-	// the record of where the work of dispatch queues was given to them.
+	// WithoutDiagnostics leaves out what Xcode has an app load. A launch under a debugger has the
+	// check that the interface is only used on the main thread, whose findings the app prints, and
+	// the record of where the work of dispatch queues was given to them; every launch has what
+	// gives out the app's log as the app sees it, without which the device's log is read.
 	WithoutDiagnostics bool
 	// GPU has Metal give the app devices whose work can be captured: see Run.CaptureGPU. It
 	// makes Metal slower, so it is only for a run that is to capture.
@@ -142,6 +156,12 @@ type Run struct {
 	device  *coredevice.Device
 	release func()
 	once    sync.Once
+	// entries is what the entries of the log begin with that the app writes out itself; without it
+	// they come from the device's log.
+	entries string
+	// places are where in the source entries were logged, by binary and offset.
+	placing sync.Mutex
+	places  map[[2]string]crashreports.Place
 	// outputDone is closed when the process's output has been read to its end; nil for a
 	// run that does not have the process's streams.
 	outputDone chan struct{}
@@ -231,8 +251,15 @@ func (m *Manager) Start(ctx context.Context, options StartOptions) (*Run, error)
 	// The process starts stopped whoever lets it go: its end is asked for before it runs,
 	// since the device tells no status of a process that has ended already, as one that
 	// exits at once would have.
+	if least != nil {
+		run.entries = fmt.Sprintf("OSLOG-%08X", rand.Uint32())
+	}
+	environment := options.environment(run.entries)
+	if environment[logRedirectPrefix] != run.entries {
+		run.entries = ""
+	}
 	pid, err := apps.LaunchWith(ctx, run.device, apps.LaunchOptions{
-		BundleID: options.Bundle, Arguments: options.Arguments, Environment: options.environment(),
+		BundleID: options.Bundle, Arguments: options.Arguments, Environment: environment,
 		TerminateExisting: true, StartStopped: true, Stdio: stdio,
 	})
 	if err != nil {
@@ -245,9 +272,13 @@ func (m *Manager) Start(ctx context.Context, options StartOptions) (*Run, error)
 	run.log.add(KindState, "launched "+options.Bundle+" as process "+strconv.FormatUint(pid, 10), nil)
 	monitor, _ := apps.MonitorTermination(run.ctx, run.device, pid)
 	run.outputDone = make(chan struct{})
-	go run.readOutput(stdio)
-	if least != nil {
-		go run.streamLog(*least, options.SystemLog)
+	if least == nil {
+		go run.readOutput(stdio, 0)
+	} else {
+		go run.readOutput(stdio, least.Rank())
+		if run.entries == "" || options.SystemLog {
+			go run.streamLog(*least, options.SystemLog)
+		}
 	}
 	switch {
 	case options.Debug:
@@ -280,8 +311,9 @@ const (
 	introspectionFolder = "/usr/lib/system/introspection"
 )
 
-// environment is what the process gets, with the diagnostics of a debugged one.
-func (o StartOptions) environment() map[string]string {
+// environment is what the process gets, with the diagnostics of a debugged one and what has it give
+// out its log, whose entries begin with a prefix.
+func (o StartOptions) environment(entries string) map[string]string {
 	environment := maps.Clone(o.Environment)
 	if environment == nil {
 		environment = make(map[string]string)
@@ -289,12 +321,26 @@ func (o StartOptions) environment() map[string]string {
 	if o.GPU {
 		environment[captureVariable] = "1"
 	}
-	if _, own := environment[insertedLibraries]; own || !o.Debug && !o.suspended || o.WithoutDiagnostics {
+	if _, own := environment[insertedLibraries]; own || o.WithoutDiagnostics {
 		return environment
 	}
-	environment[insertedLibraries] = diagnosticLibraries
-	if _, own := environment[libraryPath]; !own {
-		environment[libraryPath] = introspectionFolder
+	var libraries []string
+	if entries != "" {
+		libraries = append(libraries, logRedirect)
+		for name, value := range logRedirection(entries) {
+			if _, own := environment[name]; !own {
+				environment[name] = value
+			}
+		}
+	}
+	if o.Debug || o.suspended {
+		libraries = append(libraries, diagnosticLibraries)
+		if _, own := environment[libraryPath]; !own {
+			environment[libraryPath] = introspectionFolder
+		}
+	}
+	if len(libraries) > 0 {
+		environment[insertedLibraries] = strings.Join(libraries, ":")
 	}
 	return environment
 }
@@ -304,7 +350,7 @@ func logLevel(name string) (*ostrace.Level, error) {
 	case LogLevelNone:
 		return nil, nil
 	case "":
-		name = "default"
+		name = "debug"
 	}
 	level, known := ostrace.ParseLevel(name)
 	if !known {
@@ -363,6 +409,9 @@ func (m *Manager) Close() {
 	}
 	m.lldb.Close()
 	m.forgetCondition()
+	m.reading.Lock()
+	m.forgetLog()
+	m.reading.Unlock()
 	for _, kept := range blocks {
 		kept.Close()
 	}
@@ -370,17 +419,12 @@ func (m *Manager) Close() {
 
 // readOutput turns what the process prints into events until the device closes the stream,
 // which it does when the process ends.
-func (r *Run) readOutput(stdio *apps.Stdio) {
+func (r *Run) readOutput(stdio *apps.Stdio, least int) {
 	defer close(r.outputDone)
 	defer stdio.Close()
 	stop := context.AfterFunc(r.ctx, func() { stdio.Close() })
 	defer stop()
-	lines := newLineSplitter(func(line string) {
-		if r.duplicate(&r.recentLog, &r.recentOutput, printedMessage(line)) {
-			return
-		}
-		r.log.add(KindOutput, line, nil)
-	})
+	lines := r.outputLines(least)
 	buffer := make([]byte, 32<<10)
 	for {
 		n, err := stdio.Read(buffer)
@@ -388,10 +432,59 @@ func (r *Run) readOutput(stdio *apps.Stdio) {
 			lines.write(buffer[:n])
 		}
 		if err != nil {
-			lines.flush()
+			lines.flush(true)
 			return
 		}
 	}
+}
+
+// outputLines makes events of what the process writes: its lines, and the entries of its log if it
+// gives them out itself, from a level on.
+func (r *Run) outputLines(least int) *lineSplitter {
+	if r.entries == "" {
+		return newLineSplitter(func(line string) {
+			if r.duplicate(&r.recentLog, &r.recentOutput, printedMessage(line)) {
+				return
+			}
+			r.log.add(KindOutput, line, nil)
+		})
+	}
+	reader := newEntryReader(r.entries, func(line string) { r.log.add(KindOutput, line, nil) }, func(fields map[string]string, message string) {
+		log, level, uuid, offset := logOf(fields)
+		if known, is := ostrace.ParseLevel(level); is && known.Rank() < least {
+			return
+		}
+		r.place(log, uuid, offset)
+		r.log.add(KindLog, message, func(event *Event) { event.Level, event.Source, event.Log = level, log.source(), log })
+	})
+	lines := newLineSplitter(reader.line)
+	lines.idle = func(partial string) bool {
+		reader.flush()
+		return reader.open(partial)
+	}
+	return lines
+}
+
+// place finds the line of the source that logged an entry, for a build that this computer has.
+func (r *Run) place(log *Log, uuid string, offset uint64) {
+	if uuid == "" || offset == 0 {
+		return
+	}
+	key := [2]string{uuid, strconv.FormatUint(offset, 16)}
+	r.placing.Lock()
+	defer r.placing.Unlock()
+	place, known := r.places[key]
+	if !known {
+		names := crashreports.Names{Build: r.manager.Symbols.Table}
+		if places := names.At(uuid, offset, true); len(places) > 0 {
+			place = places[0]
+		}
+		if r.places == nil {
+			r.places = make(map[[2]string]crashreports.Place)
+		}
+		r.places[key] = place
+	}
+	log.Function, log.File, log.Line = place.Function, place.File, place.Line
 }
 
 // printedMessage is the message of a line NSLog printed, which leads with the time, the
@@ -427,13 +520,14 @@ func (r *Run) duplicate(other, own *[]recentLine, message string) bool {
 	return false
 }
 
-// systemSubsystem tells whether a log entry comes from one of Apple's own subsystems.
-func systemSubsystem(subsystem string) bool {
-	return strings.HasPrefix(subsystem, "com.apple.")
+// systemLibrary tells whether a binary is one of Apple's own, by its path.
+func systemLibrary(path string) bool {
+	return strings.HasPrefix(path, "/System/") || strings.HasPrefix(path, "/usr/lib/") || strings.HasPrefix(path, "/private/preboot/")
 }
 
-// streamLog turns the process's unified log into events until the run ends. system keeps
-// the entries of Apple's subsystems below the error level too.
+// streamLog turns the process's entries in the device's log into events until the run ends. system
+// keeps those of Apple's libraries below the error level too. Of a process that gives out its log
+// itself only what that leaves out is taken.
 func (r *Run) streamLog(least ostrace.Level, system bool) {
 	errorLevel, _ := ostrace.ParseLevel("error")
 	var lastText string
@@ -459,7 +553,8 @@ func (r *Run) streamLog(least ostrace.Level, system bool) {
 			if entry.Level.Rank() < least.Rank() {
 				continue
 			}
-			if !system && systemSubsystem(entry.Subsystem) && entry.Level.Rank() < errorLevel.Rank() {
+			quiet := systemLibrary(entry.Image) && entry.Level.Rank() < errorLevel.Rank()
+			if quiet && !system || r.entries != "" && !quiet {
 				continue
 			}
 			// A message repeated at once, as a framework does in a loop, is kept once.
@@ -472,14 +567,15 @@ func (r *Run) streamLog(least ostrace.Level, system bool) {
 			if r.duplicate(&r.recentOutput, &r.recentLog, entry.Message) {
 				continue
 			}
-			source := entry.Subsystem
-			if entry.Category != "" {
-				source += ":" + entry.Category
+			log := &Log{
+				Subsystem: entry.Subsystem, Category: entry.Category, Library: path.Base(entry.Image), Thread: entry.Thread,
+				Activity: entry.Activity, Logged: entry.Time, Issue: entry.Subsystem == runtimeIssues,
 			}
+			r.place(log, entry.ImageUUID.String(), uint64(entry.ImageOffset))
 			// The event keeps the time it arrived, as the output does, so the two read in
 			// order; the device's clock differs from this computer's.
 			r.log.add(KindLog, entry.Message, func(event *Event) {
-				event.Level, event.Source = entry.Level.String(), source
+				event.Level, event.Source, event.Log = entry.Level.String(), log.source(), log
 			})
 		}
 		stop()
@@ -513,8 +609,11 @@ func (r *Run) waitEnd(monitor *apps.TerminationMonitor) {
 		return
 	}
 	outcome := "exited with status " + strconv.Itoa(termination.ExitCode)
-	if err != nil {
+	switch {
+	case err != nil:
 		outcome = "ended (" + err.Error() + ")"
+	case termination.Signal != 0:
+		outcome = "ended by " + debugserver.SignalName(termination.Signal)
 	}
 	r.access.Lock()
 	if r.stopping {
@@ -566,11 +665,18 @@ var crashWaits = []time.Duration{time.Second, time.Second, 2 * time.Second, 4 * 
 func (r *Run) findCrash() bool {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.ctx), time.Minute)
 	defer cancel()
+	// A report has the device's time, which need not be this computer's.
+	started := r.Started.Add(-time.Minute)
+	if r.device != nil {
+		if now, err := r.device.Time(ctx); err == nil {
+			started = started.Add(time.Until(now))
+		}
+	}
 	for attempt := 0; ; attempt++ {
 		reports, err := r.manager.host.CrashReports(ctx)
 		if err == nil {
 			for _, report := range reports {
-				if report.PID != int(r.PID) || report.Date.Before(r.Started.Add(-time.Minute)) {
+				if report.PID != int(r.PID) || report.Date.Before(started) {
 					continue
 				}
 				r.reportCrash(ctx, report)
@@ -595,7 +701,7 @@ func (r *Run) reportCrash(ctx context.Context, report crashreports.Report) {
 	text := "crash report " + report.Name + ": " + report.Exception
 	if data, err := r.manager.host.CrashReport(ctx, report.Name); err == nil {
 		if crash, err := crashreports.ParseCrash(data); err == nil {
-			text = "crash report " + report.Name + "\n" + crash.Summary(r.manager.Symbols.Table, 12)
+			text = "crash report " + report.Name + "\n" + crash.Summary(r.manager.reportNames(), 12)
 		}
 	}
 	r.log.add(KindCrash, text, nil)

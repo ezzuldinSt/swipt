@@ -15,6 +15,7 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	"github.com/swipt-automation/swipt/internal/coredevice/accessibility"
+	"github.com/swipt-automation/swipt/internal/coredevice/crashreports"
 	"github.com/swipt-automation/swipt/internal/coredevice/display"
 	"github.com/swipt-automation/swipt/internal/coredevice/hid"
 	"github.com/swipt-automation/swipt/internal/coredevice/pasteboard"
@@ -68,6 +69,8 @@ type Phone struct {
 	languageAccess sync.Mutex
 	language       string
 	languageAt     time.Time
+
+	reports crashreports.Lister
 }
 
 type simulatedLocation struct {

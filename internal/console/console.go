@@ -79,6 +79,10 @@ func (c *console) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		c.serveViews(w, r, strings.TrimSuffix(name, "/"))
 		return
 	}
+	if name, ofDevice := strings.CutPrefix(r.URL.Path+"/", DevicePath); ofDevice {
+		c.serveDevice(w, r, strings.TrimSuffix(name, "/"))
+		return
+	}
 	if name, found := ofGPU(r.URL.Path); found {
 		c.serveGPU(w, r, name)
 		return

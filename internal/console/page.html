@@ -48,6 +48,12 @@
   .line.log .text { color: color-mix(in srgb, var(--fg) 82%, var(--muted)); }
   .line.log.error .text, .line.log.fault .text, .line.crash .text { color: var(--error); }
   .line.log.debug .text, .line.log.info .text { color: var(--muted); }
+  .line.log.issue .text { color: var(--stop); }
+  .line .place { color: var(--accent); white-space: nowrap; }
+  /* What is known of an entry besides its text, as Xcode's console shows it under each. */
+  .line .about { display: none; color: var(--muted); font-size: 11px; }
+  #lines.details .line .about, .line.open .about { display: block; }
+  .line.log { cursor: default; }
   .line.state .text { color: var(--state); }
   .line.stop .text { color: var(--stop); }
   #lines.no-output .line.output, #lines.no-log .line.log, #lines.no-state .line.state, #lines.no-stop .line.stop, #lines.no-crash .line.crash, .line.unmatched { display: none; }
@@ -103,6 +109,7 @@
   <button id="memory" class="single" title="Look into the app's memory, as Xcode's memory graph does" disabled>Memory</button>
   <button id="override" class="single" title="Change the app's appearance and text size, or have the device act as if it were hot or its network slow">Overrides</button>
   <button id="gpu" class="single" title="Capture what the app has the GPU do, as Xcode's Metal debugger does">GPU</button>
+  <button id="device" class="single" title="What the whole device logged before now, and its crash reports">Device</button>
   <span class="gap"></span>
   <input type="text" id="bundle" placeholder="Bundle identifier" spellcheck="false" size="26">
   <label class="check"><input type="checkbox" id="debug">Debug</label>
@@ -132,6 +139,8 @@
         <button data-kind="stop" class="on" title="Stops in the debugger">Stops</button>
         <button data-kind="crash" class="on" title="Crash reports">Crash</button>
       </span>
+      <select id="level" title="The least severe log entries to show"><option value="0">All levels</option><option value="1">Info and up</option><option value="2">Default and up</option><option value="3">Errors and faults</option><option value="4">Faults</option></select>
+      <button id="details" class="single" title="Show under each log entry its level, library, subsystem, thread and activity">Details</button>
       <button id="follow" class="single on" title="Keep the newest line in view">Follow</button>
       <button id="clear" class="single" title="Empty the view">Clear</button>
     </div>
@@ -197,6 +206,9 @@
   };
 
   const matches = (text) => !filter || text.toLowerCase().includes(filter);
+  const ranks = { debug: 0, info: 1, default: 2, error: 3, fault: 4 };
+  let least = 0;
+  const shownLine = (line) => matches(line.dataset.all) && (line.dataset.rank === "" || Number(line.dataset.rank) >= least);
 
   const append = (event) => {
     const line = document.createElement("div");
@@ -216,7 +228,27 @@
     text.className = "text";
     text.textContent = event.text;
     line.append(text);
-    if (!matches(event.text + " " + (event.source || ""))) line.classList.add("unmatched");
+    const log = event.log;
+    if (log) {
+      if (log.issue) line.classList.add("issue");
+      const about = document.createElement("span");
+      about.className = "about";
+      const known = [["Type", log.issue ? "runtime issue" : event.level], ["Timestamp", (log.logged || "").replace("T", " ")], ["Library", log.library],
+        ["Subsystem", log.subsystem], ["Category", log.category], ["TID", log.thread ? "0x" + log.thread.toString(16) : ""], ["Activity", log.activity || ""], ["Function", log.function]];
+      about.textContent = known.filter(([, value]) => value).map(([name, value]) => name + ": " + value).join(" | ");
+      text.append(about);
+      if (log.file) {
+        const place = document.createElement("span");
+        place.className = "place";
+        place.textContent = log.file.split(/[\\/]/).pop() + ":" + log.line;
+        place.title = log.file + ":" + log.line;
+        line.append(place);
+      }
+      line.ondblclick = () => line.classList.toggle("open");
+    }
+    line.dataset.all = event.text + " " + (event.source || "") + " " + (log ? (log.library || "") + " " + (log.file || "") : "");
+    line.dataset.rank = event.kind === "log" && event.level in ranks ? ranks[event.level] : "";
+    if (!shownLine(line)) line.classList.add("unmatched");
     lines.append(line);
   };
 
@@ -349,6 +381,7 @@
   for (const button of document.querySelectorAll("[data-step]")) button.onclick = act("step", button.dataset.step);
   element("stop").onclick = act("stop");
   element("memory").onclick = () => { location.href = base + "memory/?" + query + "&run=" + encodeURIComponent(shown); };
+  element("device").onclick = () => { location.href = base + "device/?" + query; };
   element("gpu").onclick = () => { location.href = base + "gpu/?" + query + "&run=" + encodeURIComponent(shown); };
   element("views").onclick = () => { location.href = base + "views/?" + query + "&run=" + encodeURIComponent(shown); };
 
@@ -538,9 +571,15 @@
     if (follow) lines.scrollTop = lines.scrollHeight;
   };
   element("clear").onclick = () => lines.replaceChildren();
-  element("filter").oninput = () => {
-    filter = element("filter").value.trim().toLowerCase();
-    for (const line of lines.children) line.classList.toggle("unmatched", !matches(line.textContent));
+  const refilter = () => {
+    for (const line of lines.children) if (line.dataset.all !== undefined) line.classList.toggle("unmatched", !shownLine(line));
+    if (follow) lines.scrollTop = lines.scrollHeight;
+  };
+  element("filter").oninput = () => { filter = element("filter").value.trim().toLowerCase(); refilter(); };
+  element("level").onchange = () => { least = Number(element("level").value); refilter(); };
+  element("details").onclick = () => {
+    lines.classList.toggle("details", element("details").classList.toggle("on"));
+    if (follow) lines.scrollTop = lines.scrollHeight;
   };
   // Scrolling up to read holds the view; scrolling back to the end follows again.
   lines.onscroll = () => {

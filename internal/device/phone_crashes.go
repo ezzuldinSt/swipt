@@ -10,7 +10,7 @@ import (
 
 // crashReports runs use on the vended crash reports directory. A missing
 // report is ErrNotFound.
-func (p *Phone) crashReports(ctx context.Context, flush bool, use func(files *afc.Client) error) error {
+func (p *Phone) crashReports(ctx context.Context, flush bool, use func(files *afc.Client, open func() (crashreports.Folder, error)) error) error {
 	c, ctx, done, err := p.begin(ctx)
 	if err != nil {
 		return err
@@ -22,13 +22,19 @@ func (p *Phone) crashReports(ctx context.Context, flush bool, use func(files *af
 			c.logger.Debug(E.Cause(err, "flush the crash reports"))
 		}
 	}
-	files, err := crashreports.Open(ctx, c.device)
+	open := func() (*afc.Client, error) {
+		files, err := crashreports.Open(ctx, c.device)
+		if err == nil {
+			context.AfterFunc(ctx, func() { files.Close() })
+		}
+		return files, err
+	}
+	files, err := open()
 	if err != nil {
 		return err
 	}
 	defer files.Close()
-	defer context.AfterFunc(ctx, func() { files.Close() })()
-	err = use(files)
+	err = use(files, func() (crashreports.Folder, error) { return open() })
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -41,8 +47,8 @@ func (p *Phone) crashReports(ctx context.Context, flush bool, use func(files *af
 // CrashReports lists the device's crash reports, newest first, after asking
 // the device to move pending ones into the directory.
 func (p *Phone) CrashReports(ctx context.Context) (reports []crashreports.Report, err error) {
-	err = p.crashReports(ctx, true, func(files *afc.Client) error {
-		reports, err = crashreports.List(files)
+	err = p.crashReports(ctx, true, func(files *afc.Client, open func() (crashreports.Folder, error)) error {
+		reports, err = p.reports.List(files, open)
 		return err
 	})
 	return reports, err
@@ -50,7 +56,7 @@ func (p *Phone) CrashReports(ctx context.Context) (reports []crashreports.Report
 
 // CrashReport reads a report's text.
 func (p *Phone) CrashReport(ctx context.Context, name string) (data []byte, err error) {
-	err = p.crashReports(ctx, false, func(files *afc.Client) error {
+	err = p.crashReports(ctx, false, func(files *afc.Client, _ func() (crashreports.Folder, error)) error {
 		data, err = crashreports.Read(files, name)
 		return err
 	})
@@ -59,7 +65,7 @@ func (p *Phone) CrashReport(ctx context.Context, name string) (data []byte, err 
 
 // RemoveCrashReport deletes a report.
 func (p *Phone) RemoveCrashReport(ctx context.Context, name string) error {
-	return p.crashReports(ctx, false, func(files *afc.Client) error {
+	return p.crashReports(ctx, false, func(files *afc.Client, _ func() (crashreports.Folder, error)) error {
 		return crashreports.Remove(files, name)
 	})
 }

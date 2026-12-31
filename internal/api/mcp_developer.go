@@ -12,7 +12,6 @@ import (
 	"time"
 
 	E "github.com/sagernet/sing/common/exceptions"
-	"github.com/swipt-automation/swipt/internal/coredevice/crashreports"
 	"github.com/swipt-automation/swipt/internal/debugger"
 	"github.com/swipt-automation/swipt/internal/devtools"
 	"github.com/swipt-automation/swipt/internal/gputrace"
@@ -41,8 +40,8 @@ type appRunInput struct {
 	Environment map[string]string `json:"environment,omitempty" jsonschema:"Environment variables to add"`
 	Debug       bool              `json:"debug,omitempty" jsonschema:"Hold a debugger on the process from its start; the app must be signed for development"`
 	Breakpoints []string          `json:"breakpoints,omitempty" jsonschema:"Breakpoints to set before the app's code runs, as debug_breakpoint takes them"`
-	LogLevel    string            `json:"logLevel,omitempty" jsonschema:"The least severe level of the unified log to keep: debug, info, default (the default), error, fault, or none"`
-	SystemLog   bool              `json:"systemLog,omitempty" jsonschema:"Keep the log entries of Apple's own subsystems below the error level too"`
+	LogLevel    string            `json:"logLevel,omitempty" jsonschema:"The least severe level of the unified log to keep: debug (the default, as in Xcode), info, default, error, fault, or none"`
+	SystemLog   bool              `json:"systemLog,omitempty" jsonschema:"Keep all that Apple's own libraries log, not only their errors and faults"`
 	Diagnostics *bool             `json:"diagnostics,omitempty" jsonschema:"With debug: check that the app uses its interface only on the main thread, and print where it does not, as in Xcode (default true)"`
 	WaitMs      float64           `json:"waitMs,omitempty" jsonschema:"How long to gather the first events before answering, in milliseconds (default 2500)"`
 }
@@ -65,7 +64,7 @@ type debugAttachInput struct {
 	PID         int      `json:"pid,omitempty" jsonschema:"Or the process's identifier"`
 	Stop        bool     `json:"stop,omitempty" jsonschema:"Leave the process stopped after attaching"`
 	Breakpoints []string `json:"breakpoints,omitempty" jsonschema:"Breakpoints to set before the process goes on"`
-	LogLevel    string   `json:"logLevel,omitempty" jsonschema:"The least severe level of the unified log to keep (default: default)"`
+	LogLevel    string   `json:"logLevel,omitempty" jsonschema:"The least severe level of the unified log to keep: debug (the default), info, default, error, fault, or none"`
 }
 
 type debugBreakpointInput struct {
@@ -147,7 +146,7 @@ func (s *Server) addDeveloperTools(server *mcp.Server) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "app_run",
 		Title:       "Run an app and gather its output",
-		Description: "Launch an app on the device as an IDE's Run does: with arguments and environment variables, gathering what it prints (print, NSLog, stderr), its unified log (os_log, Logger), its exit and its crash report, summarized with the symbols this computer has. An app of that bundle that runs already is ended first. With debug, a debugger is held on it from its start. Answers the run's first events; app_output reads on",
+		Description: "Launch an app on the device as an IDE's Run does: with arguments and environment variables, gathering what it prints (print, stderr) and logs (os_log, Logger, NSLog) in one order, as Xcode's console has it: with levels, subsystems, private values shown, and the source line for a build registered with the symbols tool; then its exit and its crash report, summarized with what it means. An app of that bundle that runs already is ended first. With debug, a debugger is held on it from its start. Answers the run's first events; app_output reads on",
 	}, s.appRun)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "app_output",
@@ -1460,19 +1459,6 @@ func (s *Server) symbols(ctx context.Context, req *mcp.CallToolRequest, input sy
 		lines = append(lines, line)
 	}
 	return textResult(strings.Join(lines, "\n")), nil, nil
-}
-
-// renderCrash writes a crash report as a crash log, named with this computer's symbols.
-func (s *Server) renderCrash(data []byte, allThreads bool) (string, bool) {
-	crash, err := crashreports.ParseCrash(data)
-	if err != nil {
-		return "", false
-	}
-	options := crashreports.RenderOptions{AllThreads: allThreads}
-	if s.options.Developer != nil {
-		options.Lookup = s.options.Developer.Symbols.Table
-	}
-	return crash.Render(options), true
 }
 
 // debugSiblings lists the debug information that lies beside an archive as build tools

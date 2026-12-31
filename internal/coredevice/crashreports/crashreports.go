@@ -5,13 +5,16 @@ package crashreports
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	E "github.com/sagernet/sing/common/exceptions"
@@ -105,11 +108,13 @@ type header struct {
 	Name         string `json:"name"`
 	AppName      string `json:"app_name"`
 	BundleID     string `json:"bundleID"`
+	Incident     string `json:"incident_id"`
 	Timestamp    string `json:"timestamp"`
 	BugType      string `json:"bug_type"`
 	OSVersion    string `json:"os_version"`
 	AppVersion   string `json:"app_version"`
 	BuildVersion string `json:"build_version"`
+	Simulated    int    `json:"is_simulated"`
 }
 
 type exception struct {
@@ -203,6 +208,16 @@ func (r *Report) readBody(body []byte) {
 			if decoder.Decode(&value) == nil {
 				r.Termination = value.String()
 			}
+		case "panicString":
+			var value string
+			if decoder.Decode(&value) == nil {
+				what, process, pid := panicked(value)
+				r.Exception, r.PID = what, pid
+				if process != "" {
+					r.Process = process
+				}
+			}
+			return
 		case "threads", "usedImages":
 			return
 		default:
@@ -240,47 +255,128 @@ func (t termination) String() string {
 	return strings.Join(parts, ": ")
 }
 
-// List summarizes the reports in the directory, newest first.
-func List(files *afc.Client) ([]Report, error) {
-	names, err := files.ReadDirectory("/")
+const (
+	// listConnections is how many connections read reports at a time: each takes four exchanges with
+	// the device, so 232 of them took 22 s one after another over Wi-Fi.
+	listConnections = 6
+	// listAlone is how many are read on one connection, as more would cost more to open.
+	listAlone = 8
+)
+
+// Folder is the directory of reports as List reads it: an *afc.Client.
+type Folder interface {
+	ReadDirectory(path string) ([]string, error)
+	ReadHead(path string, limit int) ([]byte, error)
+	Close() error
+}
+
+// Lister lists the reports of a device. It remembers what it read of them, as a report does not
+// change once it is there.
+type Lister struct {
+	access sync.Mutex
+	known  map[string]Report
+}
+
+// List summarizes the reports in the directory, newest first. open vends the directory once more.
+func (l *Lister) List(files Folder, open func() (Folder, error)) ([]Report, error) {
+	all, err := files.ReadDirectory("/")
 	if err != nil {
 		return nil, E.Cause(err, "crashreports: list")
 	}
-	reports := make([]Report, 0, len(names))
-	for _, name := range names {
+	l.access.Lock()
+	defer l.access.Unlock()
+	known := make(map[string]Report, len(all))
+	var unread []string
+	for _, name := range all {
 		if !strings.HasSuffix(name, Extension) {
 			continue
 		}
-		head, err := files.ReadHead("/"+name, headLength)
-		if err != nil {
-			if afc.IsNotFound(err) {
-				continue
-			}
-			return nil, E.Cause(err, "crashreports: read ", name)
+		if report, is := l.known[name]; is {
+			known[name] = report
+		} else {
+			unread = append(unread, name)
 		}
-		report, err := ParseReport(name, head)
-		if err != nil {
-			report = Report{Name: name, Process: processOfName(name)}
-		}
+	}
+	// What was removed is forgotten.
+	l.known = known
+	read, err := readHeads(files, open, unread)
+	reports := make([]Report, 0, len(known)+len(read))
+	for _, report := range known {
 		reports = append(reports, report)
 	}
-	slicesSortReports(reports)
+	for _, one := range read {
+		if one.whole {
+			known[one.report.Name] = one.report
+		}
+		reports = append(reports, one.report)
+	}
+	if err != nil {
+		return nil, err
+	}
+	sortReports(reports)
 	return reports, nil
 }
 
-func slicesSortReports(reports []Report) {
-	for index := 1; index < len(reports); index++ {
-		for at := index; at > 0 && after(reports[at], reports[at-1]); at-- {
-			reports[at], reports[at-1] = reports[at-1], reports[at]
-		}
-	}
+type readReport struct {
+	report Report
+	// whole tells that its header could be read.
+	whole bool
 }
 
-func after(a, b Report) bool {
-	if !a.Date.Equal(b.Date) {
-		return a.Date.After(b.Date)
+// readHeads summarizes the reports of these names, those that are still there.
+func readHeads(files Folder, open func() (Folder, error), names []string) (read []readReport, err error) {
+	var access sync.Mutex
+	var next int
+	var failure error
+	work := func(files Folder) {
+		for {
+			access.Lock()
+			if next >= len(names) || failure != nil {
+				access.Unlock()
+				return
+			}
+			name := names[next]
+			next++
+			access.Unlock()
+			head, err := files.ReadHead("/"+name, headLength)
+			if err != nil {
+				if afc.IsNotFound(err) {
+					continue
+				}
+				access.Lock()
+				failure = E.Cause(err, "crashreports: read ", name)
+				access.Unlock()
+				return
+			}
+			report, err := ParseReport(name, head)
+			if err != nil {
+				report = Report{Name: name, Process: processOfName(name)}
+			}
+			access.Lock()
+			read = append(read, readReport{report, err == nil})
+			access.Unlock()
+		}
 	}
-	return a.Name > b.Name
+	var workers sync.WaitGroup
+	if len(names) > listAlone && open != nil {
+		for range listConnections - 1 {
+			workers.Go(func() {
+				// Without another connection the first one reads them all.
+				if more, err := open(); err == nil {
+					work(more)
+					_ = more.Close()
+				}
+			})
+		}
+	}
+	work(files)
+	workers.Wait()
+	return read, failure
+}
+
+// sortReports puts the newest first.
+func sortReports(reports []Report) {
+	slices.SortStableFunc(reports, func(a, b Report) int { return cmp.Or(b.Date.Compare(a.Date), strings.Compare(b.Name, a.Name)) })
 }
 
 // Read answers a report's text.
@@ -306,6 +402,32 @@ func Remove(files *afc.Client, name string) error {
 	return nil
 }
 
+// Group is reports that tell of the same, the newest first.
+type Group []Report
+
+// Groups puts reports together that are of one kind, process, exception and end, the most frequent
+// first, as Xcode's Organizer does with those of many devices.
+func Groups(reports []Report) []Group {
+	at := make(map[[5]string]int)
+	var groups []Group
+	for _, report := range reports {
+		// Where in memory it happened differs each time.
+		what := addresses.ReplaceAllString(report.Exception, "0x")
+		key := [5]string{report.BugType, report.Process, report.AppVersion, what, report.Termination}
+		index, known := at[key]
+		if !known {
+			index = len(groups)
+			at[key] = index
+			groups = append(groups, nil)
+		}
+		groups[index] = append(groups[index], report)
+	}
+	slices.SortStableFunc(groups, func(a, b Group) int { return len(b) - len(a) })
+	return groups
+}
+
+var addresses = regexp.MustCompile(`0x[0-9a-fA-F]+`)
+
 // Describe spells a report on one line.
 func Describe(report Report) string {
 	var text strings.Builder
@@ -315,7 +437,11 @@ func Describe(report Report) string {
 		// why a later hour can sort below an earlier one.
 		text.WriteString("  " + report.Date.Format("2006-01-02 15:04:05 -0700"))
 	}
-	text.WriteString("  " + report.Process)
+	kind := KindName(report.BugType)
+	if kind == "" {
+		kind = strings.TrimSpace("report " + report.BugType)
+	}
+	text.WriteString("  " + kind + "  " + report.Process)
 	if report.PID != 0 {
 		fmt.Fprintf(&text, "[%d]", report.PID)
 	}
