@@ -305,6 +305,9 @@ func (g *Graph) readNodes(packed []byte, space int) error {
 			node.dead = word == longRecord && low|class|size == 0
 		} else {
 			exponent := word & 15
+			// Only blocks are written this way, whatever the one before is: a region that would fit
+			// is a long record all the same.
+			node.Kind = KindBlock
 			node.Address += uint64(word>>4&0x3ff) << exponent
 			node.Size, node.Class, node.dead = uint64(word>>14&31)<<exponent, word>>19, false
 		}
