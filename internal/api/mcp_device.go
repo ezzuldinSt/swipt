@@ -51,6 +51,22 @@ type logsInput struct {
 	Count      int     `json:"count,omitempty" jsonschema:"At most this many entries (default 500): the first when listening, the newest of the past log"`
 }
 
+type appExitsInput struct {
+	Process string `json:"process,omitempty" jsonschema:"Only this app's bundle ID, or a part of it; for another process what launchd calls it, such as com.apple.searchd"`
+	PID     uint32 `json:"pid,omitempty" jsonschema:"Only this process ID"`
+	Last    string `json:"last,omitempty" jsonschema:"How far back to look: 30m, 2h, 1d (default 2h)"`
+	Since   string `json:"since,omitempty" jsonschema:"In place of last: from this time on, by the device's clock: 14:05, 2026-11-09 14:05 or RFC 3339"`
+	All     bool   `json:"all,omitempty" jsonschema:"Also the services, extensions and system processes that ended as they should; without it all apps, and of the rest only what went wrong"`
+	Count   int    `json:"count,omitempty" jsonschema:"At most this many, the newest (default 100)"`
+}
+
+type appDiagnosticsInput struct {
+	BundleID string `json:"bundleId" jsonschema:"The app's bundle ID"`
+	PID      uint32 `json:"pid,omitempty" jsonschema:"Only what is of this process ID, as app_exits tells it"`
+	Full     bool   `json:"full,omitempty" jsonschema:"Write out all of them; without it the last few"`
+	Simulate bool   `json:"simulate,omitempty" jsonschema:"Have MetricKit deliver made up ones to the app, which runs under LLDB, to try its code that takes them"`
+}
+
 type crashReportsInput struct {
 	Process string `json:"process,omitempty" jsonschema:"Only the reports of this process or bundle ID"`
 	Kind    string `json:"kind,omitempty" jsonschema:"Only this kind: crash, fault (the process went on), memory (ended as memory ran short), stackshot (a hang), cpu, disk, gpu, panic, restart; all when left out"`
@@ -63,7 +79,8 @@ type crashReportInput struct {
 }
 
 type crashReportReadInput struct {
-	Name    string `json:"name" jsonschema:"The report's file name, as crash_reports lists it"`
+	Name    string `json:"name,omitempty" jsonschema:"The report's file name, as crash_reports lists it"`
+	File    string `json:"file,omitempty" jsonschema:"In place of name: the path of a report on this computer, from any device: a .ips or .crash file (also of TestFlight or App Store Connect), an .xccrashpoint folder, or the JSON of a MetricKit diagnostic"`
 	Full    bool   `json:"full,omitempty" jsonschema:"Write all of it, as Xcode shows it: every thread's stack, the registers and the binaries; without it the crashed thread's stack alone"`
 	Process string `json:"process,omitempty" jsonschema:"In a report of many processes, as a stackshot or a memory report is, the one to write out: its name or ID"`
 	Raw     bool   `json:"raw,omitempty" jsonschema:"Answer the .ips text as the device wrote it: a JSON header line, then the JSON body"`
@@ -86,9 +103,21 @@ func (s *Server) addDeviceTools(server *mcp.Server) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "crash_report",
 		Title:       "Read a crash report",
-		Description: "Read a report as Xcode shows it, with what its codes mean before it: the exception, the termination, what the libraries said, and the stacks with every frame named: by the device, by the names of the system's libraries kept here, and, with file and line and the functions that were inlined, by the builds registered with the symbols tool. Reports of hangs, memory, processor and disk use and panics are written out too",
+		Description: "Read a report as Xcode shows it, with what its codes mean before it: the exception, the termination, what the libraries said, and the stacks with every frame named: by the device, by the names of the system's libraries kept here, and, with file and line and the functions that were inlined, by the builds registered with the symbols tool. Reports of hangs, memory, processor and disk use and panics are written out too. With file it reads one that is on this computer, from TestFlight, App Store Connect, a user or MetricKit, and names it the same way",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 	}, s.crashReport)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "app_exits",
+		Title:       "Tell why apps ended",
+		Description: "Tell which apps ended and why, from the device's log, though nobody listened: exited, crashed (with its report, or why the device wrote none, which app_diagnostics may have), ended by the user in the app switcher, for its memory (with what it used and its limit), by the watchdog, for holding on to background time, and what else the system ends an app for. An app that is gone without a crash report is found here",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}, s.appExits)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "app_diagnostics",
+		Title:       "Ask an app for what MetricKit has of it",
+		Description: "Ask an app that is signed for development for the diagnostics MetricKit has of it: its crashes with their stacks, also those of which the device wrote no report as it has too many, its hangs and too much use of the processor or the disk. Named and explained as crash_report does. Unless the app runs under LLDB already it is started for it, in front, and ended, which takes up to a minute. MetricKit delivers each once, and only to an app that has asked before: they are saved on this computer, for crash_report with file. An app that uses MetricKit itself, and is started by Swipt for this, may miss what is delivered then. With simulate MetricKit delivers one made up crash, hang, processor, disk and launch diagnostic to the app's own subscribers, as Xcode's Simulate MetricKit Payloads does: for that the app runs under LLDB (debug_lldb) and has subscribed",
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: new(false)},
+	}, s.appDiagnostics)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "app_files",
 		Title:       "List an app's files",

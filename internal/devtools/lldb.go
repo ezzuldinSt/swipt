@@ -258,8 +258,9 @@ func (l *LLDB) process(ctx context.Context, options LLDBOptions, progress func(s
 			return nil, err
 		}
 	}
+	run.watchEnd()
 	if least != nil {
-		go run.streamLog(*least, options.SystemLog)
+		go run.streamLog(*least, options.SystemLog, false, func() {})
 	}
 	go run.waitEnd(nil)
 	return run, nil
@@ -309,6 +310,7 @@ func (l *LLDB) connect(ctx context.Context, run *Run, options LLDBOptions, progr
 	if err != nil {
 		return nil, err
 	}
+	m.noteImages(images)
 	if client, err = session.Release(ctx); err != nil {
 		return nil, err
 	}
@@ -338,6 +340,14 @@ func (l *LLDB) connect(ctx context.Context, run *Run, options LLDBOptions, progr
 			}
 		}
 	}
+	loading := relay.Loading
+	relay.Loading = func(process debugserver.Process, images []debugserver.Image) {
+		m.noteImages(images)
+		if loading != nil {
+			loading(process, images)
+		}
+	}
+
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, err

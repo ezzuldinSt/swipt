@@ -49,11 +49,15 @@
   #entries .signpost > span:last-child, #entries .activity > span:last-child { color: var(--signpost); }
   #found .row { grid-template-columns: 130px 80px minmax(110px, 220px) minmax(60px, 120px) minmax(0, 1fr); padding: 3px 10px; }
   #found .row > span:nth-child(1), #found .row > span:nth-child(4) { color: var(--muted); }
+  #gone .row { grid-template-columns: 130px minmax(140px, 280px) 90px minmax(0, 1fr); padding: 3px 10px; }
+  #gone .row > span:nth-child(1), #gone .row > span:nth-child(3) { color: var(--muted); }
+  #gone .wrong { border-left-color: var(--error); } #gone .wrong > span:last-child { color: var(--error); }
+  body.dropping #reports .detail { outline: 2px dashed var(--accent); outline-offset: -6px; }
   .empty { padding: 24px 10px; color: var(--muted); }
   .detail pre { margin: 0; padding: 8px 10px; white-space: pre-wrap; overflow-wrap: anywhere; }
   .about { display: flex; flex-wrap: wrap; gap: 4px 16px; padding: 8px 10px 0; color: var(--muted); }
   .about b { font-weight: 500; color: var(--fg); }
-  #reports .list { flex: 1; } #reports .detail { flex: 2; }
+  #reports .list { flex: 1; } #reports .detail { flex: 2; } #endings .detail { flex: none; max-height: 40%; }
   #report pre { white-space: pre; }
   #note { flex: none; padding: 4px 10px; min-height: 16px; border-top: 1px solid var(--edge); color: var(--muted); }
   #note.error { color: var(--error); }
@@ -63,6 +67,8 @@
     #entries .row > span:nth-child(4) { grid-column: 1 / -1; white-space: normal; overflow-wrap: anywhere; }
     #found .row { grid-template-columns: 130px minmax(0, 1fr); }
     #found .row > span:nth-child(4) { display: none; } #found .row > span:nth-child(5) { grid-column: 1 / -1; }
+    #gone .row { grid-template-columns: 130px minmax(0, 1fr); }
+    #gone .row > span:nth-child(3) { display: none; } #gone .row > span:nth-child(4) { grid-column: 1 / -1; }
   }
 </style>
 </head>
@@ -71,6 +77,7 @@
   <button id="back" title="The apps that were run">Console</button>
   <span class="group" role="tablist">
     <button id="tab-log" role="tab" class="on" title="What the device logged before now">Log</button>
+    <button id="tab-endings" role="tab" title="Which apps ended, and why">Endings</button>
     <button id="tab-reports" role="tab" title="Crashes, hangs, memory that ran out, panics">Reports</button>
   </span>
   <span class="gap"></span>
@@ -93,11 +100,27 @@
   <div class="list mono" id="entries"><div class="empty">The device keeps some hours of what it logs. Choose how far back to look, and read it.</div></div>
   <div class="detail" id="entry" hidden><div class="about"></div><pre></pre></div>
 </main>
+<main id="endings" hidden>
+  <div class="bar">
+    <label class="check">Last <select id="ended"><option value="1800">30 minutes</option><option value="7200" selected>2 hours</option><option value="43200">12 hours</option><option value="86400">day</option></select></label>
+    <label class="check" title="Also services, extensions and system processes that ended as they should"><input type="checkbox" id="every">Everything that ended</label>
+    <input type="text" id="whose" placeholder="Process or bundle identifier" spellcheck="false" size="24">
+    <button id="look" title="Read it from the device's log">Read</button>
+    <span class="gap"></span>
+    <button id="logofend" title="What the process logged in the half minute before" disabled>Log before it</button>
+    <button id="reportofend" title="The crash report of it" disabled>Crash report</button>
+    <button id="askofend" title="The device wrote no report of this crash. MetricKit may have it: the app is started, asked for it and ended, which takes up to a minute. It must be signed for development." hidden>Ask the app for it</button>
+  </div>
+  <div class="list" id="gone"></div>
+  <div class="detail" id="why"><pre></pre></div>
+</main>
 <main id="reports" hidden>
   <div class="bar">
     <select id="kind" title="Kinds of reports"><option value="">All kinds</option></select>
     <input type="text" id="of" placeholder="Process" spellcheck="false" size="20">
     <button id="reload">Reload</button>
+    <button id="open" title="A .ips or .crash file, as TestFlight and App Store Connect give out, or MetricKit's JSON. It can also be dropped on this page.">Open a file…</button>
+    <input type="file" id="file" accept=".ips,.crash,.json,.txt,.log" hidden>
     <span class="gap"></span>
     <label class="check"><input type="checkbox" id="full">Whole report</label>
     <button id="logof" title="What the process logged in the half minute before" disabled>Log before it</button>
@@ -113,9 +136,9 @@
   const query = "token=" + encodeURIComponent(token);
   const element = (id) => document.getElementById(id);
   const say = (text, isError) => { element("note").textContent = text || ""; element("note").classList.toggle("error", !!isError); };
-  const ask = async (name, values) => {
+  const ask = async (name, values, file) => {
     const parts = Object.entries(values || {}).filter(([, value]) => value !== "" && value !== false && value !== undefined).map(([key, value]) => key + "=" + encodeURIComponent(value === true ? "1" : value));
-    const response = await fetch(base + name + "?" + [query, ...parts].join("&"));
+    const response = await fetch(base + name + "?" + [query, ...parts].join("&"), file ? { method: "POST", body: file } : undefined);
     if (!response.ok) throw new Error(await response.text());
     return response.json();
   };
@@ -141,19 +164,21 @@
   });
 
   const tab = (name) => {
-    for (const each of ["log", "reports"]) {
+    for (const each of ["log", "endings", "reports"]) {
       element(each).hidden = each !== name;
       element("tab-" + each).classList.toggle("on", each === name);
     }
     if (name === "reports" && !reports) readReports();
+    if (name === "endings" && !endings) readEndings();
   };
   element("tab-log").onclick = () => tab("log");
+  element("tab-endings").onclick = () => tab("endings");
   element("tab-reports").onclick = () => tab("reports");
   element("back").onclick = () => { location.href = consoleBase + "?" + query; };
 
   // The log.
   const entries = element("entries"), entryView = element("entry");
-  let about = ""; // the report whose log is shown, in place of the last minutes
+  let about = null; // what the log shown came before, in place of the last minutes: {label, report} or {label, until, pid}
   const showEntry = (entry) => {
     entryView.hidden = false;
     const known = [["Time", entry.time], ["Process", entry.process + " [" + entry.pid + "]"], ["Level", entry.level || entry.kind], ["Subsystem", entry.subsystem], ["Category", entry.category],
@@ -175,7 +200,7 @@
     const started = performance.now();
     try {
       const answer = await ask("log", {
-        last: about ? 30 : element("last").value, report: about, level: element("level").value, process: element("process").value.trim(), subsystem: element("subsystem").value.trim(),
+        last: about ? 30 : element("last").value, report: about?.report, until: about?.until, pid: about?.pid, level: element("level").value, process: element("process").value.trim(), subsystem: element("subsystem").value.trim(),
         contains: element("contains").value.trim(), activities: element("activities").checked, signposts: element("signposts").checked,
       });
       if (answer.error) { entries.replaceChildren(empty("The log could not be read.")); say(answer.error, true); return; }
@@ -198,29 +223,120 @@
       element("read").disabled = false;
     }
   };
-  const setAbout = (name) => {
-    about = name;
-    element("before").hidden = !name;
-    element("before").textContent = name ? "the 30 s before " + name : "";
-    element("last").parentElement.hidden = !!name;
+  const setAbout = (what) => {
+    about = what;
+    element("before").hidden = !what;
+    element("before").textContent = what ? "the 30 s before " + what.label : "";
+    element("last").parentElement.hidden = !!what;
   };
-  element("before").onclick = () => setAbout("");
+  const readLogBefore = (what) => {
+    setAbout(what);
+    element("process").value = "";
+    element("level").value = "";
+    tab("log");
+    readLog();
+  };
+  element("before").onclick = () => setAbout(null);
   element("before").title = "Click to look at the last minutes again";
   element("before").style.cursor = "pointer";
   element("read").onclick = readLog;
   for (const id of ["process", "subsystem", "contains"]) element(id).onkeydown = (event) => { if (event.key === "Enter") readLog(); };
   keys(entries);
 
+  // The endings.
+  const gone = element("gone"), whyText = element("why").querySelector("pre");
+  let endings = null, ending = null;
+  const listEndings = () => {
+    const whose = element("whose").value.trim().toLowerCase();
+    const shown = endings.filter((each) => !whose || each.process.toLowerCase().includes(whose));
+    gone.replaceChildren(...shown.map((each) => {
+      const row = document.createElement("div");
+      row.className = "row" + (each.wrong ? " wrong" : "") + (each === ending ? " chosen" : "");
+      row.tabIndex = -1;
+      row.append(cell(each.time), cell(each.process + " [" + each.pid + "]"), cell(each.ran, "It had run for " + each.ran), cell(each.why));
+      row.onclick = () => choose(gone, row, () => {
+        ending = each;
+        whyText.textContent = each.process + " [" + each.pid + "] had run for " + each.ran + ", and " + (each.why.startsWith("exited") ? each.why : "was " + each.why) + "." + (each.report ? "\nCrash report: " + each.report : "");
+        element("logofend").disabled = false;
+        element("reportofend").disabled = !each.report;
+        element("askofend").hidden = !each.unwritten || !each.app;
+      });
+      return row;
+    }));
+    if (!shown.length) gone.append(empty(endings.length ? "None of these." : "No app ended in that time."));
+  };
+  const readEndings = async () => {
+    element("look").disabled = element("logofend").disabled = element("reportofend").disabled = true;
+    ending = null;
+    element("askofend").hidden = true;
+    whyText.textContent = "";
+    gone.replaceChildren(empty("Reading the device's log… The further back, the longer it takes."));
+    say("");
+    const started = performance.now();
+    try {
+      const answer = await ask("endings", { last: element("ended").value, all: element("every").checked });
+      if (answer.error) { gone.replaceChildren(empty("The log could not be read.")); say(answer.error, true); return; }
+      endings = answer.endings;
+      listEndings();
+      element("now").textContent = "On the device it was " + answer.now.slice(11);
+      say(endings.length + " ended, " + endings.filter((each) => each.wrong).length + " of them to look into; in " + ((performance.now() - started) / 1000).toFixed(1) + " s" + (answer.from ? "; the device has its log since " + answer.from : "") + (answer.unread ? "; a part could not be read: " + answer.unread : ""), !!answer.unread);
+    } catch (error) {
+      gone.replaceChildren(empty("The log could not be read."));
+      say(String(error.message || error), true);
+    } finally {
+      element("look").disabled = false;
+    }
+  };
+  element("look").onclick = readEndings;
+  element("every").onchange = element("ended").onchange = readEndings;
+  element("whose").oninput = () => { if (endings) listEndings(); };
+  element("logofend").onclick = () => readLogBefore({ label: ending.process + "'s end", until: ending.time, pid: ending.pid });
+  element("reportofend").onclick = async () => {
+    const name = ending.report;
+    tab("reports");
+    if (!reports) await readReports();
+    chosen = (reports || []).find((report) => report.name === name) || { name };
+    listReports();
+    showReport();
+  };
+  element("askofend").onclick = async () => {
+    const { process, pid } = ending;
+    element("askofend").disabled = true;
+    say("Starting " + process + " and asking it. This takes up to a minute…");
+    try {
+      const answer = await ask("diagnostics", { bundle: process, process: pid }, "x");
+      if (answer.error) { say(answer.error, true); return; }
+      tab("reports");
+      found.querySelector(".chosen")?.classList.remove("chosen");
+      chosen = { name: process + " [" + pid + "], from MetricKit", text: answer.text };
+      showReport();
+    } catch (error) {
+      say(String(error.message || error), true);
+    } finally {
+      element("askofend").disabled = false;
+    }
+  };
+  keys(gone);
+
   // The reports.
   const found = element("found"), reportText = element("report").querySelector("pre");
-  let reports = null, chosen = null;
+  let reports = null, chosen = null, full = "";
+  // openFile writes out a report that is on this computer; it is chosen in place of one of the list.
+  const openFile = (file) => {
+    if (!file) return;
+    tab("reports");
+    found.querySelector(".chosen")?.classList.remove("chosen");
+    chosen = { name: file.name, file };
+    showReport();
+  };
   const showReport = async () => {
-    const name = chosen.name;
+    const { name, file, text } = chosen;
     reportText.textContent = "Reading " + name + "…";
     element("copy").disabled = element("logof").disabled = true;
     try {
-      const answer = await ask("report", { name, full: element("full").checked });
-      if (chosen.name !== name) return;
+      const full = element("full").checked;
+      const answer = text ? { text } : file ? await ask("file", { full }, file) : await ask("report", { name, full });
+      if (chosen.name !== name || chosen.file !== file) return;
       reportText.textContent = answer.error || answer.text;
       reportText.parentElement.scrollTop = 0;
       element("copy").disabled = !!answer.error;
@@ -242,7 +358,7 @@
       return row;
     }));
     if (!shown.length) found.append(empty(reports.length ? "No such reports." : "The device has no reports."));
-    say(shown.length + " of " + reports.length + " reports");
+    say(shown.length + " of " + reports.length + " reports" + (full ? ". The device has so many crashes of " + full + " that it hardly writes more until old ones are deleted." : ""), !!full);
   };
   const readReports = async () => {
     say("Reading the reports…");
@@ -250,6 +366,7 @@
       const answer = await ask("reports");
       if (answer.error) { say(answer.error, true); reports = null; found.replaceChildren(empty(answer.error)); return; }
       reports = answer.reports;
+      full = (answer.full || []).join(", ");
       const kinds = [...new Set(reports.map((report) => report.kind))].sort(), before = element("kind").value;
       element("kind").replaceChildren(new Option("All kinds", ""), ...kinds.map((kind) => new Option(kind + " (" + reports.filter((report) => report.kind === kind).length + ")", kind)));
       element("kind").value = kinds.includes(before) ? before : "";
@@ -258,6 +375,17 @@
       say(String(error.message || error), true);
     }
   };
+  element("open").onclick = () => element("file").click();
+  element("file").onchange = () => { openFile(element("file").files[0]); element("file").value = ""; };
+  for (const [type, over] of [["dragover", true], ["dragleave", false], ["drop", false]]) {
+    addEventListener(type, (event) => {
+      if (!event.dataTransfer?.types.includes("Files")) return;
+      event.preventDefault();
+      if (over) tab("reports");
+      document.body.classList.toggle("dropping", over);
+      if (type === "drop") openFile(event.dataTransfer.files[0]);
+    });
+  }
   element("kind").onchange = listReports;
   element("of").oninput = () => { if (reports) listReports(); };
   element("reload").onclick = readReports;
@@ -265,13 +393,7 @@
   element("copy").onclick = async () => {
     try { await navigator.clipboard.writeText(reportText.textContent); say("Copied."); } catch (error) { say("The browser did not allow copying.", true); }
   };
-  element("logof").onclick = () => {
-    setAbout(chosen.name);
-    element("process").value = "";
-    element("level").value = "";
-    tab("log");
-    readLog();
-  };
+  element("logof").onclick = () => readLogBefore({ label: chosen.name, report: chosen.name });
   keys(found);
 })();
 </script>

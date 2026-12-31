@@ -459,3 +459,25 @@ func Describe(report Report) string {
 	}
 	return text.String()
 }
+
+// crashesKept is how many crash reports of one process the device keeps. With that many there it writes
+// another only now and then, picked at random; else "Log limit exceeded" (iOS 27.0.1).
+const crashesKept = 25
+
+// Full names the processes of which the device has so many crash reports that it hardly writes more.
+func Full(reports []Report) []string {
+	counts := make(map[string]int)
+	for _, report := range reports {
+		if report.BugType == KindCrash {
+			counts[report.Process]++
+		}
+	}
+	var full []string
+	for process, count := range counts {
+		if count >= crashesKept {
+			full = append(full, process)
+		}
+	}
+	slices.Sort(full)
+	return full
+}

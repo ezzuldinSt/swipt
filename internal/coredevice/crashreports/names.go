@@ -1,6 +1,7 @@
 package crashreports
 
 import (
+	"strconv"
 	"strings"
 
 	"github.com/swipt-automation/swipt/internal/symbols"
@@ -97,4 +98,55 @@ func (n Names) demangle(places []*Place) {
 	for index, name := range n.Demangle(names) {
 		places[index].Function = name
 	}
+}
+
+// Call is an address of a stack that is told by its binary's UUID and how far in it it is, as the
+// system's checkers and MetricKit tell stacks.
+type Call struct {
+	UUID   string
+	Offset uint64
+}
+
+// NamedCall is a call with a function that it is in. One call is several where functions were inlined.
+type NamedCall struct {
+	Call
+	Place
+}
+
+// Stack names the calls of a stack, the innermost first.
+func (n Names) Stack(calls []Call) []NamedCall {
+	var out []NamedCall
+	for index, call := range calls {
+		places := n.at(call.UUID, call.Offset, index > 0)
+		if len(places) == 0 {
+			places = []Place{{}}
+		}
+		for _, place := range places {
+			out = append(out, NamedCall{call, place})
+		}
+	}
+	places := make([]*Place, len(out))
+	for index := range out {
+		places[index] = &out[index].Place
+	}
+	n.demangle(places)
+	return out
+}
+
+// Text writes a call with the name of its library, if that is known.
+func (c NamedCall) Text(library string) string {
+	if library == "" {
+		library = "<" + c.UUID + ">"
+	}
+	if c.Function == "" {
+		return library + " + " + strconv.FormatUint(c.Call.Offset, 10)
+	}
+	text := library + "  " + c.Function + " + " + strconv.FormatUint(c.Place.Offset, 10)
+	if c.File != "" {
+		text += " (" + baseName(c.File) + ":" + strconv.Itoa(c.Line) + ")"
+	}
+	if c.Inlined {
+		text += " [inlined]"
+	}
+	return text
 }

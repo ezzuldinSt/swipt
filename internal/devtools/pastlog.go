@@ -34,6 +34,8 @@ type LogQuery struct {
 	Activities, Signposts bool
 	// Count keeps only so many of the newest.
 	Count int
+	// match picks the entries instead of all but the time.
+	match func(entry *unifiedlog.Entry) bool
 }
 
 // pastLog is the log as it was collected last. It stays for a moment, for further questions about
@@ -119,6 +121,10 @@ func (m *Manager) PastLog(ctx context.Context, query LogQuery) (*Past, error) {
 	past := &Past{Now: now}
 	if past.Entries, past.Unread = kept.archive.Read(query.query(appPath)); past.Unread != nil && len(past.Entries) == 0 {
 		return nil, past.Unread
+	}
+	for index := range past.Entries {
+		entry := &past.Entries[index]
+		entry.Message = m.IssueText(entry.Subsystem, entry.Image, entry.Message)
 	}
 	if from := kept.archive.From(); from.After(query.Since) {
 		past.From = from.In(now.Location())
@@ -207,6 +213,9 @@ func (m *Manager) DeviceTime(ctx context.Context) (time.Time, error) {
 }
 
 func (q *LogQuery) query(appPath string) unifiedlog.Query {
+	if q.match != nil {
+		return unifiedlog.Query{Since: q.Since, Until: q.Until, Match: q.match}
+	}
 	contains := strings.ToLower(q.Contains)
 	return unifiedlog.Query{Since: q.Since, Until: q.Until, PID: uint32(max(q.PID, 0)), Last: q.Count, Match: func(entry *unifiedlog.Entry) bool {
 		switch entry.Kind {

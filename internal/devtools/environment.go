@@ -162,39 +162,11 @@ func (r *Run) Override(ctx context.Context, environment Environment) (string, er
 	if err != nil {
 		return "", err
 	}
-	l, err := r.LLDB()
-	if err != nil {
-		return "", err
-	}
-	if !l.capturing.TryLock() {
-		return "", E.New("a capture is being made or replayed")
-	}
-	defer l.capturing.Unlock()
-	c := &gpuCapture{l: l, adapter: l.current()}
-	running, release, err := c.borrow(ctx)
+	c, release, err := r.lend(ctx, false)
 	if err != nil {
 		return "", err
 	}
 	defer release()
-	if running {
-		// UIKit is changed between two turns of the main thread's loop, as the app does it.
-		err = c.settle(ctx)
-	} else if now, _ := c.adapter.State(); now.Stop != nil {
-		defer func() {
-			_, _ = c.ask(ctx, "thread select -t "+strconv.FormatInt(now.Stop.Thread, 10))
-		}()
-	}
-	if err == nil {
-		_, err = c.ask(ctx, "thread select 1")
-	}
-	if err != nil {
-		return "", err
-	}
-	for _, command := range textCommand {
-		if _, err = c.ask(ctx, command); err != nil {
-			return "", err
-		}
-	}
 	if expression != "" {
 		changed, err := c.text(ctx, expression)
 		if err != nil {
@@ -203,7 +175,7 @@ func (r *Run) Override(ctx context.Context, environment Environment) (string, er
 		if changed == "" {
 			return "", errNoScene
 		}
-		if !running {
+		if !c.ran {
 			return "changed as soon as the app goes on", nil
 		}
 		if err = c.pass(ctx, appliesWithin); err != nil {

@@ -133,7 +133,11 @@ func (s *Server) logEntryText(entry ostrace.Entry, details bool) string {
 	if entry.Subsystem != "" || entry.Category != "" {
 		fmt.Fprintf(&line, " [%s:%s]", entry.Subsystem, entry.Category)
 	}
-	line.WriteString(" " + strings.ReplaceAll(entry.Message, "\n", "\n    "))
+	message := entry.Message
+	if s.options.Developer != nil {
+		message = s.options.Developer.IssueText(entry.Subsystem, entry.Image, message)
+	}
+	line.WriteString(" " + strings.ReplaceAll(message, "\n", "\n    "))
 	if details {
 		if entry.Activity != 0 {
 			line.WriteString("  {activity " + strconv.FormatUint(entry.Activity, 10) + "}")
@@ -326,6 +330,107 @@ func parseMoment(text string, now time.Time) (time.Time, error) {
 	return time.Time{}, E.New(strconv.Quote(text), " is no time; write 14:05, 14:05:30, 2026-11-09 14:05 or RFC 3339")
 }
 
+// exitsBack is how far back endings are looked for unless told otherwise.
+const exitsBack = 2 * time.Hour
+
+func (s *Server) appExits(ctx context.Context, _ *mcp.CallToolRequest, input appExitsInput) (*mcp.CallToolResult, any, error) {
+	if input.Count < 0 {
+		return nil, nil, E.New("count must be positive")
+	}
+	developer, err := s.developer()
+	if err != nil {
+		return nil, nil, err
+	}
+	query := devtools.EndingsQuery{Last: exitsBack, Process: input.Process, PID: input.PID, All: input.All}
+	switch {
+	case input.Last != "" && input.Since != "":
+		return nil, nil, E.New("name either last or since")
+	case input.Last != "":
+		if query.Last, err = parseSpan(input.Last); err != nil {
+			return nil, nil, err
+		}
+	case input.Since != "":
+		now, err := developer.DeviceTime(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		query.Last = 0
+		if query.Since, err = parseMoment(input.Since, now); err != nil {
+			return nil, nil, err
+		}
+	}
+	found, err := developer.Endings(ctx, query)
+	if err != nil {
+		return nil, nil, err
+	}
+	var lines []string
+	if !found.From.IsZero() {
+		lines = append(lines, "(the device has its log since "+found.From.Format("2006-01-02 15:04:05")+")")
+	}
+	if found.Unread != nil {
+		lines = append(lines, "(a part of the log could not be read: "+found.Unread.Error()+")")
+	}
+	endings := found.Endings
+	if len(endings) == 0 {
+		return textResult(strings.Join(append(lines, "none ended in that time; on the device it is "+found.Now.Format("2006-01-02 15:04:05")), "\n")), nil, nil
+	}
+	if input.Count == 0 {
+		input.Count = reportsCount
+	}
+	if left := len(endings) - input.Count; left > 0 {
+		lines = append(lines, fmt.Sprintf("… %d earlier left out: name a process, or ask for more with count", left))
+		endings = endings[left:]
+	}
+	for index := range endings {
+		lines = append(lines, endings[index].Text())
+	}
+	return textResult(strings.Join(lines, "\n")), nil, nil
+}
+
+func (s *Server) appDiagnostics(ctx context.Context, _ *mcp.CallToolRequest, input appDiagnosticsInput) (*mcp.CallToolResult, any, error) {
+	developer, err := s.developer()
+	if err != nil {
+		return nil, nil, err
+	}
+	if input.Simulate {
+		data, subscribers, err := developer.SimulateDiagnostics(ctx, input.BundleID)
+		if err != nil {
+			return nil, nil, err
+		}
+		text, err := developer.ReportFile(data, crashreports.ReadOptions{Short: !input.Full})
+		if err != nil {
+			return nil, nil, err
+		}
+		to := fmt.Sprintf("Delivered to the app's subscribers, %d of them. ", subscribers)
+		if subscribers == 0 {
+			to = "The app has not subscribed to MetricKit (MXMetricManager's addSubscriber), so nobody took these. "
+		}
+		return textResult(to + "These are made up:\n" + text), nil, nil
+	}
+	data, file, err := developer.Diagnostics(ctx, input.BundleID, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(data) == 0 {
+		return textResult("MetricKit has delivered nothing. An app that asks for the first time becomes known to it by that: what happens from now on is delivered, a crash at the next start"), nil, nil
+	}
+	options := crashreports.ReadOptions{Short: !input.Full}
+	if input.PID != 0 {
+		options.Process = strconv.FormatUint(uint64(input.PID), 10)
+	}
+	text, err := developer.ReportFile(data, options)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(text) > outputBytes {
+		text = strings.ToValidUTF8(text[:outputBytes], "") + "\n… more is in the file"
+	}
+	if file != "" {
+		text = "saved as " + file + "\n" + text
+	}
+	return textResult(text), nil, nil
+}
+
 func (s *Server) crashReports(ctx context.Context, _ *mcp.CallToolRequest, input crashReportsInput) (*mcp.CallToolResult, any, error) {
 	if input.Count < 0 {
 		return nil, nil, E.New("count must be positive")
@@ -367,19 +472,88 @@ func (s *Server) crashReports(ctx context.Context, _ *mcp.CallToolRequest, input
 	if left := len(lines) - input.Count; left > 0 {
 		lines = append(lines[:input.Count], fmt.Sprintf("… and %d more: name a kind or a process, or ask for more with count", left))
 	}
+	if full := crashreports.Full(all); len(full) > 0 {
+		lines = append(lines, "The device has so many crash reports of "+strings.Join(full, ", ")+" that it hardly writes more: they come again once old ones are deleted, which only the user decides. Until then app_diagnostics may have a crash")
+	}
 	return textResult(strings.Join(lines, "\n")), nil, nil
 }
 
-func (s *Server) crashReport(ctx context.Context, _ *mcp.CallToolRequest, input crashReportReadInput) (*mcp.CallToolResult, any, error) {
-	if err := crashreports.CheckName(input.Name); err != nil {
-		return nil, nil, err
-	}
-	data, err := s.readReport(ctx, input.Name)
+// reportFileMost is how large a report's file may be: those of hangs have the stacks of all processes.
+const reportFileMost = 64 << 20
+
+// readReportFile reads a report of this computer's. A folder, as the .xccrashpoint of Xcode's Organizer
+// is, has to have one alone.
+func readReportFile(path string) (data []byte, from string, err error) {
+	info, err := os.Stat(path)
 	if err != nil {
-		return nil, nil, err
+		return nil, "", err
+	}
+	if info.IsDir() {
+		var found []string
+		_ = filepath.WalkDir(path, func(name string, entry os.DirEntry, err error) error {
+			if err != nil || len(found) > reportsCount {
+				return filepath.SkipAll
+			}
+			switch strings.ToLower(filepath.Ext(name)) {
+			case ".ips", ".crash":
+				if entry.Type().IsRegular() {
+					found = append(found, name)
+				}
+			}
+			return nil
+		})
+		switch len(found) {
+		case 0:
+			return nil, "", E.New("no .ips or .crash file is in ", path)
+		case 1:
+			path = found[0]
+		default:
+			return nil, "", E.New("several reports are there; name one of them:\n", strings.Join(found, "\n"))
+		}
+		if info, err = os.Stat(path); err != nil {
+			return nil, "", err
+		}
+	}
+	if !info.Mode().IsRegular() || info.Size() > reportFileMost {
+		return nil, "", E.New(path, " is no report: it has ", info.Size()>>20, " MB")
+	}
+	data, err = os.ReadFile(path)
+	return data, path, err
+}
+
+func (s *Server) crashReport(ctx context.Context, _ *mcp.CallToolRequest, input crashReportReadInput) (*mcp.CallToolResult, any, error) {
+	if (input.Name == "") == (input.File == "") {
+		return nil, nil, E.New("name either a report of the device's or a file")
+	}
+	if input.File != "" && input.Raw {
+		return nil, nil, E.New("raw is for the device's reports: the file is on this computer already")
+	}
+	var data []byte
+	var err error
+	if input.File != "" {
+		var from string
+		if data, from, err = readReportFile(input.File); err != nil {
+			return nil, nil, err
+		}
+		input.Name = filepath.Base(from)
+	} else {
+		if err = crashreports.CheckName(input.Name); err != nil {
+			return nil, nil, err
+		}
+		if data, err = s.readReport(ctx, input.Name); err != nil {
+			return nil, nil, err
+		}
 	}
 	text := string(data)
-	if !input.Raw && s.options.Developer != nil {
+	if input.File != "" {
+		developer, err := s.developer()
+		if err != nil {
+			return nil, nil, err
+		}
+		if text, err = developer.ReportFile(data, crashreports.ReadOptions{Process: input.Process, Short: !input.Full && input.Save == ""}); err != nil {
+			return nil, nil, err
+		}
+	} else if !input.Raw && s.options.Developer != nil {
 		written, err := s.options.Developer.Report(data, crashreports.ReadOptions{Process: input.Process, Short: !input.Full && input.Save == ""})
 		if err != nil && ctx.Err() != nil {
 			return nil, nil, err

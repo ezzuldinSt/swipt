@@ -19,6 +19,7 @@ func (m *Manager) reportNames() crashreports.Names {
 		}
 		demangler := symbols.NewDemangler(folders...)
 		libraries := debugger.NewLibraryNames(m.SystemSymbols)
+		m.kept = libraries
 		m.names = crashreports.Names{Build: m.Symbols.Table, System: libraries.Table, InCache: libraries.InCache, Demangle: demangler.Names}
 	})
 	return m.names
@@ -30,6 +31,13 @@ func (m *Manager) reportNames() crashreports.Names {
 func (m *Manager) Report(data []byte, options crashreports.ReadOptions) (string, error) {
 	options.Names = m.reportNames()
 	return crashreports.Readable(data, options)
+}
+
+// ReportFile writes a report that is in a file of this computer, from this device or another: a .ips
+// or .crash file, or what MetricKit gave an app as JSON.
+func (m *Manager) ReportFile(data []byte, options crashreports.ReadOptions) (string, error) {
+	options.Names = m.reportNames()
+	return crashreports.ReadableFile(data, options)
 }
 
 // Reports lists the device's reports, the newest first.

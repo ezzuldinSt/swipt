@@ -55,6 +55,15 @@ type Log struct {
 // runtimeIssues is the subsystem that frameworks tell of an app's mistakes with.
 const runtimeIssues = "com.apple.runtime-issues"
 
+// mainThreadChecker is the one of Xcode's checker for calls of UIKit on other threads.
+const mainThreadChecker = "com.apple.MainThreadChecker"
+
+// isIssue tells whether an entry is what Xcode shows as a runtime issue. Frameworks note things of
+// lesser levels under the same subsystem.
+func isIssue(subsystem, level string) bool {
+	return (subsystem == runtimeIssues || subsystem == mainThreadChecker) && (level == "error" || level == "fault")
+}
+
 // source is the entry's subsystem and category in one.
 func (l *Log) source() string {
 	if l.Category == "" {
@@ -265,6 +274,6 @@ func logOf(fields map[string]string) (log *Log, level, uuid string, offset uint6
 	if level == "" {
 		level = "default"
 	}
-	log.Issue = log.Subsystem == runtimeIssues
+	log.Issue = isIssue(log.Subsystem, level)
 	return log, level, fields["imgUUID"], number("offset")
 }

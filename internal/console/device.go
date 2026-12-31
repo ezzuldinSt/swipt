@@ -4,6 +4,7 @@ import (
 	"context"
 	_ "embed"
 	"html/template"
+	"io"
 	"net/http"
 	"path"
 	"slices"
@@ -65,9 +66,33 @@ type logEntry struct {
 	Place     string `json:"place,omitempty"`
 }
 
+type endingsAnswer struct {
+	Endings []endingLine `json:"endings"`
+	Now     string       `json:"now,omitempty"`
+	From    string       `json:"from,omitempty"`
+	Unread  string       `json:"unread,omitempty"`
+	Error   string       `json:"error,omitempty"`
+}
+
+type endingLine struct {
+	Time    string `json:"time"`
+	Process string `json:"process"`
+	PID     uint32 `json:"pid"`
+	App     bool   `json:"app,omitempty"`
+	Why     string `json:"why"`
+	// Wrong tells that it is one to look into.
+	Wrong  bool   `json:"wrong,omitempty"`
+	Ran    string `json:"ran"`
+	Report string `json:"report,omitempty"`
+	// Unwritten tells that the device wrote no report of a crash.
+	Unwritten bool `json:"unwritten,omitempty"`
+}
+
 type reportsAnswer struct {
 	Reports []reportLine `json:"reports"`
-	Error   string       `json:"error,omitempty"`
+	// Full are the processes of which the device hardly writes more crash reports, as it has so many.
+	Full  []string `json:"full,omitempty"`
+	Error string   `json:"error,omitempty"`
 }
 
 type reportLine struct {
@@ -85,6 +110,14 @@ type reportAnswer struct {
 }
 
 func (c *console) serveDevice(w http.ResponseWriter, r *http.Request, name string) {
+	switch name {
+	case "file":
+		c.serveReportFile(w, r)
+		return
+	case "diagnostics":
+		c.serveDiagnostics(w, r)
+		return
+	}
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
 		http.Error(w, "the device's page is read with GET", http.StatusMethodNotAllowed)
@@ -103,6 +136,16 @@ func (c *console) serveDevice(w http.ResponseWriter, r *http.Request, name strin
 			answer = logAnswer{Entries: []logEntry{}, Error: err.Error()}
 		}
 		writeJSON(w, http.StatusOK, answer)
+	case "endings":
+		answer := endingsAnswer{Endings: []endingLine{}}
+		back := time.Duration(queryNumber(r.URL.Query().Get("last"), exitsBack.Seconds(), 1, logBackMost.Seconds()) * float64(time.Second))
+		found, err := c.options.Developer.Endings(ctx, devtools.EndingsQuery{Last: back, All: r.URL.Query().Get("all") != ""})
+		if err != nil {
+			answer.Error = err.Error()
+		} else {
+			answer.fill(found)
+		}
+		writeJSON(w, http.StatusOK, answer)
 	case "reports":
 		answer := reportsAnswer{Reports: []reportLine{}}
 		reports, err := c.options.Developer.Reports(ctx)
@@ -112,6 +155,7 @@ func (c *console) serveDevice(w http.ResponseWriter, r *http.Request, name strin
 		for _, report := range reports {
 			answer.Reports = append(answer.Reports, reportLineOf(report))
 		}
+		answer.Full = crashreports.Full(reports)
 		writeJSON(w, http.StatusOK, answer)
 	case "report":
 		query := r.URL.Query()
@@ -123,6 +167,84 @@ func (c *console) serveDevice(w http.ResponseWriter, r *http.Request, name strin
 		writeJSON(w, http.StatusOK, answer)
 	default:
 		http.NotFound(w, r)
+	}
+}
+
+// reportFileMost is how large a report's file may be.
+const reportFileMost = 64 << 20
+
+// serveReportFile writes out a report that the page was given as a file.
+func (c *console) serveReportFile(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "a file is sent with POST", http.StatusMethodNotAllowed)
+		return
+	}
+	if !sameOrigin(r) {
+		http.Error(w, "another page may not send files here", http.StatusForbidden)
+		return
+	}
+	var answer reportAnswer
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, reportFileMost))
+	if err == nil {
+		query := r.URL.Query()
+		answer.Text, err = c.options.Developer.ReportFile(data, crashreports.ReadOptions{Short: query.Get("full") == "", Process: query.Get("process")})
+	}
+	if err != nil {
+		answer.Error = err.Error()
+	}
+	writeJSON(w, http.StatusOK, answer)
+}
+
+// serveDiagnostics asks an app for what MetricKit has of it, for which the app is started.
+func (c *console) serveDiagnostics(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "an app is asked with POST", http.StatusMethodNotAllowed)
+		return
+	}
+	if !sameOrigin(r) {
+		http.Error(w, "another page may not have apps asked here", http.StatusForbidden)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), logWithin)
+	defer cancel()
+	query := r.URL.Query()
+	var answer reportAnswer
+	data, file, err := c.options.Developer.Diagnostics(ctx, query.Get("bundle"), nil)
+	switch {
+	case err != nil:
+	case len(data) == 0:
+		answer.Text = "MetricKit has delivered nothing. An app that asks for the first time becomes known to it by that: what happens from now on is delivered, a crash at the next start."
+	default:
+		answer.Text, err = c.options.Developer.ReportFile(data, crashreports.ReadOptions{Short: true, Process: query.Get("process")})
+		if file != "" {
+			answer.Text = "Saved as " + file + "\n" + answer.Text
+		}
+	}
+	if err != nil {
+		answer.Error = err.Error()
+	}
+	writeJSON(w, http.StatusOK, answer)
+}
+
+// exitsBack is how far back endings are looked for unless told otherwise.
+const exitsBack = 2 * time.Hour
+
+func (a *endingsAnswer) fill(found *devtools.Endings) {
+	a.Now = found.Now.Format("2006-01-02 15:04:05")
+	if !found.From.IsZero() {
+		a.From = found.From.Format("2006-01-02 15:04:05")
+	}
+	if found.Unread != nil {
+		a.Unread = found.Unread.Error()
+	}
+	// The newest come first, as the reports do.
+	for _, ending := range slices.Backward(found.Endings) {
+		a.Endings = append(a.Endings, endingLine{
+			Time: ending.Time.Format("2006-01-02 15:04:05"), Process: ending.Label, PID: ending.PID, App: ending.App != "", Why: ending.Why(),
+			Wrong: ending.Wrong(), Ran: ending.RanText(), Report: ending.Report, Unwritten: ending.Unwritten != "",
+		})
 	}
 }
 
@@ -171,6 +293,18 @@ func (c *console) pastLog(ctx context.Context, r *http.Request) (answer logAnswe
 				query.Process = reports[at].Process
 			}
 		}
+	} else if text := asked.Get("until"); text != "" {
+		// A time is as the page was given it, which is the device's own.
+		now, err := c.options.Developer.DeviceTime(ctx)
+		if err != nil {
+			return answer, err
+		}
+		until, err := time.ParseInLocation("2006-01-02 15:04:05", text, now.Location())
+		if err != nil {
+			return answer, E.New(strconv.Quote(text), " is no time")
+		}
+		query.Since, query.Until = until.Add(-back), until.Add(2*time.Second)
+		query.PID = int(queryNumber(asked.Get("pid"), 0, 0, 1<<31-1))
 	} else {
 		query.Last = back
 	}

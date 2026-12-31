@@ -42,7 +42,7 @@ type appRunInput struct {
 	Breakpoints []string          `json:"breakpoints,omitempty" jsonschema:"Breakpoints to set before the app's code runs, as debug_breakpoint takes them"`
 	LogLevel    string            `json:"logLevel,omitempty" jsonschema:"The least severe level of the unified log to keep: debug (the default, as in Xcode), info, default, error, fault, or none"`
 	SystemLog   bool              `json:"systemLog,omitempty" jsonschema:"Keep all that Apple's own libraries log, not only their errors and faults"`
-	Diagnostics *bool             `json:"diagnostics,omitempty" jsonschema:"With debug: check that the app uses its interface only on the main thread, and print where it does not, as in Xcode (default true)"`
+	Diagnostics *bool             `json:"diagnostics,omitempty" jsonschema:"Load what Xcode loads to tell runtime issues, and what keeps the log in one order with the output: what holds up the main thread (Thread Performance Checker), with its stack, and, with debug, where the interface is used on another thread (Main Thread Checker) (default true)"`
 	WaitMs      float64           `json:"waitMs,omitempty" jsonschema:"How long to gather the first events before answering, in milliseconds (default 2500)"`
 }
 
@@ -146,7 +146,7 @@ func (s *Server) addDeveloperTools(server *mcp.Server) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "app_run",
 		Title:       "Run an app and gather its output",
-		Description: "Launch an app on the device as an IDE's Run does: with arguments and environment variables, gathering what it prints (print, stderr) and logs (os_log, Logger, NSLog) in one order, as Xcode's console has it: with levels, subsystems, private values shown, and the source line for a build registered with the symbols tool; then its exit and its crash report, summarized with what it means. An app of that bundle that runs already is ended first. With debug, a debugger is held on it from its start. Answers the run's first events; app_output reads on",
+		Description: "Launch an app on the device as an IDE's Run does: with arguments and environment variables, gathering what it prints (print, stderr) and logs (os_log, Logger, NSLog) in one order, as Xcode's console has it: with levels, subsystems, private values shown, and the source line for a build registered with the symbols tool; what holds up its main thread, as runtime issues with the stack; then how it ended and why (memory with its limit, the watchdog, the user), and its crash report, summarized with what it means. An app of that bundle that runs already is ended first. With debug, a debugger is held on it from its start. Answers the run's first events; app_output reads on",
 	}, s.appRun)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "app_output",

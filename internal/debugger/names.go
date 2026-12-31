@@ -71,6 +71,25 @@ func (n *LibraryNames) Table(uuid string) (*symbols.Table, bool) {
 	return nil, false
 }
 
+// Path answers where on the device a library is, by its UUID, if its names were kept.
+func (n *LibraryNames) Path(uuid string) string {
+	if n == nil || n.folder == "" {
+		return ""
+	}
+	uuid = strings.ToUpper(uuid)
+	n.access.Lock()
+	defer n.access.Unlock()
+	entries, _ := os.ReadDir(n.folder)
+	for _, entry := range entries {
+		if entry.IsDir() {
+			if file, found := n.cache(entry.Name()).files[uuid]; found {
+				return file.Path
+			}
+		}
+	}
+	return ""
+}
+
 // InCache finds the library that an offset from the start of a shared cache is in.
 func (n *LibraryNames) InCache(cacheUUID string, offset uint64) (uuid, path string, inLibrary uint64, found bool) {
 	if n == nil || n.folder == "" {

@@ -433,6 +433,8 @@ type gpuCapture struct {
 	breakpoints map[string]string
 	// elsewhere tells that the app stopped for another reason meanwhile.
 	elsewhere bool
+	// ran tells that the app ran as it was borrowed.
+	ran bool
 	// begun tells that Metal captures.
 	begun  bool
 	remote string

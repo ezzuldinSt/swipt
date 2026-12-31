@@ -45,15 +45,24 @@ func (c *Crash) Meaning() []string {
 	}
 	by := c.Termination.ByProcess
 	others := by != "" && by != "exc handler" && by != c.Process
+	ended := ""
+	if c.Termination.Namespace != "" && c.Termination.Namespace != "SIGNAL" {
+		ended = meaningOf(c.Termination.Namespace, c.Termination.Code)
+	}
+	patterns := c.patterns(thread)
+	out = append(out, patterns...)
 	switch c.Exception.Type {
 	case "EXC_BREAKPOINT":
+		if ended != "" || len(patterns) > 0 {
+			break
+		}
 		say("The code stopped itself: a check of Swift's failed, such as a nil that was unwrapped, an index out of range or a fatalError, or a trap of a library.")
 	case "EXC_BAD_ACCESS":
 		c.badAccess(say, thread, top)
 	case "EXC_BAD_INSTRUCTION":
 		say("The processor met an instruction that it does not have: a trap, or a jump to what is no code.")
 	case "EXC_RESOURCE":
-		say("It went over a limit of the system for what a process may use.")
+		say("%s", c.resource())
 	case "EXC_GUARD":
 		say("It touched something that is guarded, such as a file descriptor of a library's, or the system reports a fault this way.")
 	case "EXC_CRASH":
@@ -61,12 +70,8 @@ func (c *Crash) Meaning() []string {
 			say("It ended itself with abort, as a library does that finds something wrong.")
 		}
 	}
-	if c.Termination.Namespace != "" && c.Termination.Namespace != "SIGNAL" {
-		if meaning := killCodes[c.Termination.Code]; meaning != "" {
-			say("%s ended it with 0x%x: %s.", c.Termination.Namespace, c.Termination.Code, meaning)
-		} else if c.Termination.Namespace == "CODESIGNING" {
-			say("Memory that holds code was not as it was signed: code was changed or made without the right to.")
-		}
+	if ended != "" {
+		say("%s ended it with 0x%x: %s.", c.Termination.Namespace, c.Termination.Code, ended)
 	}
 	if others {
 		say("%s [%d] ended it with a signal, so this is no fault of the app's.", by, c.Termination.ByPID)
@@ -78,6 +83,68 @@ func (c *Crash) Meaning() []string {
 		say("This is not a crash: the process went on.")
 	}
 	return out
+}
+
+// raceMark is what Objective-C's runtime has in a property that is not atomic while it is being set.
+const raceMark = 0x400000000000bad0
+
+// saidPatterns are what libraries say of mistakes that are made often.
+var saidPatterns = []struct{ said, means string }{
+	{"unrecognized selector sent to", "An object was sent a message that it does not know: it is of another class than the code takes it for, or was gone and something else is in its place."},
+	{"dispatch_sync called on queue already owned by current thread", "Code on a queue waited with sync for that same queue, which can never go on."},
+	{"Trying to recursively lock an os_unfair_lock", "A thread that holds a lock wanted to take it again."},
+	{"pointer being freed was not allocated", "Memory was freed twice, or was never allocated."},
+	{"Incorrect checksum for freed object", "Memory was written after it had been freed."},
+	{"attempt to insert nil object from objects", "A nil was put into an array or a dictionary."},
+	{"was mutated while being enumerated", "A collection was changed while it was gone through, perhaps by another thread."},
+	{"Unexpectedly found nil while", "An optional was unwrapped with ! and was nil, or an outlet was not connected."},
+	{"Index out of range", "An index past the end of an array was used."},
+	{"must be used from main thread only", "UIKit was used on another thread than the main one."},
+	{"UI API called on a background thread", "UIKit was used on another thread than the main one."},
+}
+
+// patterns finds mistakes that are made often by what the libraries said and by the stack.
+func (c *Crash) patterns(thread CrashThread) (out []string) {
+	said := c.said()
+	for _, pattern := range saidPatterns {
+		if strings.Contains(said, pattern.said) {
+			out = append(out, pattern.means)
+			break
+		}
+	}
+	const near = 8
+	asserted := false
+	for index, frame := range thread.Frames {
+		if index == near {
+			break
+		}
+		switch strings.TrimSuffix(frame.Symbol, ".cold.1") {
+		case "_swift_task_checkIsolatedSwift", "swift_task_checkIsolated", "swift_task_reportUnexpectedExecutor":
+			return append(out, "Code that belongs to an actor, most often to the main one, ran on another thread: Swift 6 checks that as a closure begins. A callback that a library calls on a thread of its own must be @Sendable, and get to the actor first.")
+		case "_dispatch_assert_queue_fail":
+			asserted = true
+		}
+	}
+	if asserted {
+		out = append(out, "Code ran on another queue than it has to: a check with dispatchPrecondition, or one of a library, failed.")
+	}
+	return out
+}
+
+// resource tells which limit an EXC_RESOURCE is of.
+func (c *Crash) resource() string {
+	kind := strings.ToUpper(c.Exception.Subtype + " " + c.Exception.Message + " " + c.Exception.Codes)
+	switch {
+	case strings.Contains(kind, "MEMORY"):
+		return "It used more memory than its limit."
+	case strings.Contains(kind, "WAKEUPS"):
+		return "It woke the processor too often: a timer that fires too fast, or many small waits."
+	case strings.Contains(kind, "CPU"):
+		return "It kept the processor busy for longer than it may."
+	case strings.Contains(kind, "THREADS"):
+		return "It has too many threads: one is made for each of many waits, perhaps, as with blocking work in a concurrent queue."
+	}
+	return "It went over a limit of the system for what a process may use."
 }
 
 func (c *Crash) badAccess(say func(string, ...any), thread CrashThread, top string) {
@@ -98,6 +165,8 @@ func (c *Crash) badAccess(say func(string, ...any), thread CrashThread, top stri
 		say("The stack is full: a function that calls itself without an end, or very large local variables.")
 	case strings.Contains(subtype, "DA_ALIGN"):
 		say("The address %#x is no multiple of what the instruction needs, or no address at all, as when text is taken for a pointer.", address)
+	case known && address&^0xffff == raceMark&^0xffff && address >= raceMark:
+		say("A property of an object was used while another thread set it: Objective-C's runtime puts this address there for that moment. Set and read it on one thread, or make it atomic.")
 	case known && address < nullMost:
 		say("A null pointer was used, %d bytes into what it should point to.", address)
 	case strings.Contains(subtype, "PROTECTION_FAILURE"):

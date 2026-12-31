@@ -688,6 +688,7 @@ func (m *Manager) Attach(ctx context.Context, options AttachOptions) (*Run, erro
 			return fail(err)
 		}
 	}
+	run.watchEnd()
 	if err = run.startDebugger(ctx, false, nil); err != nil {
 		return fail(err)
 	}
@@ -702,7 +703,7 @@ func (m *Manager) Attach(ctx context.Context, options AttachOptions) (*Run, erro
 		}
 	}
 	if least != nil {
-		go run.streamLog(*least, options.SystemLog)
+		go run.streamLog(*least, options.SystemLog, false, func() {})
 	}
 	go run.waitEnd(nil)
 	if options.Stop {

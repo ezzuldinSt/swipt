@@ -21,6 +21,7 @@ import (
 	"github.com/swipt-automation/swipt/internal/coredevice/crashreports"
 	"github.com/swipt-automation/swipt/internal/coredevice/debugserver"
 	"github.com/swipt-automation/swipt/internal/coredevice/ostrace"
+	"github.com/swipt-automation/swipt/internal/debugger"
 	"github.com/swipt-automation/swipt/internal/gputrace"
 	"github.com/swipt-automation/swipt/internal/lldb"
 	"github.com/swipt-automation/swipt/internal/symbols"
@@ -49,6 +50,8 @@ type Manager struct {
 	Captures string
 	// Logs is the folder the device's past log is read in; empty reads none.
 	Logs string
+	// Diagnosed is the folder what MetricKit has of apps is saved in; empty saves none.
+	Diagnosed string
 	// dialDebugserver connects to the device's debugserver for a run.
 	dialDebugserver func(ctx context.Context, run *Run) (net.Conn, error)
 	logger          logger.ContextLogger
@@ -70,6 +73,12 @@ type Manager struct {
 	// names are what names the frames of reports.
 	named sync.Once
 	names crashreports.Names
+	// kept are the libraries of the system whose names were kept, and system where those of the shared cache
+	// are, both by UUID. binaries are the names of what has logged something.
+	kept     *debugger.LibraryNames
+	listed   sync.Once
+	system   map[string]string
+	binaries sync.Map
 	// past is the device's log as it was collected last.
 	reading sync.Mutex
 	past    *pastLog
@@ -104,6 +113,7 @@ func New(ctx context.Context, host Host, symbolsDirectory string, contextLogger 
 		m.Graphs = filepath.Join(filepath.Dir(symbolsDirectory), graphsFolder)
 		m.Captures = filepath.Join(filepath.Dir(symbolsDirectory), capturesFolder)
 		m.Logs = filepath.Join(filepath.Dir(symbolsDirectory), logsFolder)
+		m.Diagnosed = filepath.Join(filepath.Dir(symbolsDirectory), diagnosticsFolder)
 		forgetOldLogs(m.Logs)
 	}
 	return m
@@ -155,7 +165,9 @@ type Run struct {
 	cancel  context.CancelFunc
 	device  *coredevice.Device
 	release func()
-	once    sync.Once
+	// end follows what the device says about the end of the process.
+	end  *endWatch
+	once sync.Once
 	// entries is what the entries of the log begin with that the app writes out itself; without it
 	// they come from the device's log.
 	entries string
@@ -272,14 +284,27 @@ func (m *Manager) Start(ctx context.Context, options StartOptions) (*Run, error)
 	run.log.add(KindState, "launched "+options.Bundle+" as process "+strconv.FormatUint(pid, 10), nil)
 	monitor, _ := apps.MonitorTermination(run.ctx, run.device, pid)
 	run.outputDone = make(chan struct{})
+	// How it ends, and what it does wrong as it starts, is not to be missed: the streams come first.
+	streams := []<-chan struct{}{run.watchEnd()}
 	if least == nil {
 		go run.readOutput(stdio, 0)
 	} else {
 		go run.readOutput(stdio, least.Rank())
-		if run.entries == "" || options.SystemLog {
-			go run.streamLog(*least, options.SystemLog)
+		_, checked := environment["PERFC_LOG_REPORTS_TO_OSLOG"]
+		if whole := run.entries == "" || options.SystemLog; whole || checked {
+			begun := make(chan struct{})
+			go run.streamLog(*least, options.SystemLog, !whole, func() { close(begun) })
+			streams = append(streams, begun)
 		}
 	}
+	waiting, enough := context.WithTimeout(ctx, streamWait)
+	for _, begun := range streams {
+		select {
+		case <-begun:
+		case <-waiting.Done():
+		}
+	}
+	enough()
 	switch {
 	case options.Debug:
 		if err = run.startDebugger(ctx, true, options.Breakpoints); err != nil {
@@ -309,7 +334,20 @@ const (
 	// ordinary one.
 	libraryPath         = "DYLD_LIBRARY_PATH"
 	introspectionFolder = "/usr/lib/system/introspection"
+	// hangRiskLibrary is Xcode's Thread Performance Checker: it tells what keeps the main thread from
+	// answering, as waiting for a thread of a lower priority, for a lock or for the disk.
+	hangRiskLibrary = "/usr/lib/libRPAC.dylib"
 )
+
+// hangRiskSettings are what Xcode sets for it (an .xctestrun of Xcode's has them), and that it logs
+// what it finds: to Xcode it tells that another way.
+var hangRiskSettings = map[string]string{
+	"PERFC_ENABLE_EXTENDED_DIAGNOSTIC_FORMAT": "1",
+	"PERFC_ENABLE_PROFILE_MODE":               "1",
+	"PERFC_RESET_INSERT_LIBRARIES":            "1",
+	"PERFC_SUPPRESS_SYSTEM_REPORTS":           "1",
+	"PERFC_LOG_REPORTS_TO_OSLOG":              "1",
+}
 
 // environment is what the process gets, with the diagnostics of a debugged one and what has it give
 // out its log, whose entries begin with a prefix.
@@ -337,6 +375,14 @@ func (o StartOptions) environment(entries string) map[string]string {
 		libraries = append(libraries, diagnosticLibraries)
 		if _, own := environment[libraryPath]; !own {
 			environment[libraryPath] = introspectionFolder
+		}
+	}
+	if len(libraries) > 0 && !o.GPU {
+		libraries = append(libraries, hangRiskLibrary)
+		for name, value := range hangRiskSettings {
+			if _, own := environment[name]; !own {
+				environment[name] = value
+			}
 		}
 	}
 	if len(libraries) > 0 {
@@ -470,6 +516,9 @@ func (r *Run) place(log *Log, uuid string, offset uint64) {
 	if uuid == "" || offset == 0 {
 		return
 	}
+	if log.Library != "" {
+		r.manager.binaries.LoadOrStore(strings.ToUpper(uuid), log.Library)
+	}
 	key := [2]string{uuid, strconv.FormatUint(offset, 16)}
 	r.placing.Lock()
 	defer r.placing.Unlock()
@@ -525,10 +574,29 @@ func systemLibrary(path string) bool {
 	return strings.HasPrefix(path, "/System/") || strings.HasPrefix(path, "/usr/lib/") || strings.HasPrefix(path, "/private/preboot/")
 }
 
+// unreadable tells whether only one record of a stream could not be read.
+func unreadable(err error) bool {
+	_, is := errors.AsType[*ostrace.ParseError](err)
+	return is
+}
+
+// streamWait is how long an app is kept from its start for the streams that follow it to begin.
+const streamWait = 2 * time.Second
+
+func logOfEntry(entry *ostrace.Entry) *Log {
+	return &Log{
+		Subsystem: entry.Subsystem, Category: entry.Category, Library: path.Base(entry.Image), Thread: entry.Thread,
+		Activity: entry.Activity, Logged: entry.Time, Issue: isIssue(entry.Subsystem, entry.Level.String()),
+	}
+}
+
 // streamLog turns the process's entries in the device's log into events until the run ends. system
 // keeps those of Apple's libraries below the error level too. Of a process that gives out its log
-// itself only what that leaves out is taken.
-func (r *Run) streamLog(least ostrace.Level, system bool) {
+// itself only what that leaves out is taken, and with risksOnly only what the checker of hang risks
+// finds, and hangs. begun is called once the first stream is there, or will not be.
+func (r *Run) streamLog(least ostrace.Level, system, risksOnly bool, begun func()) {
+	begun = sync.OnceFunc(begun)
+	defer begun()
 	errorLevel, _ := ostrace.ParseLevel("error")
 	var lastText string
 	var lastAt time.Time
@@ -540,17 +608,30 @@ func (r *Run) streamLog(least ostrace.Level, system bool) {
 			}
 			return
 		}
+		begun()
 		stop := context.AfterFunc(r.ctx, func() { stream.Close() })
 		for {
 			entry, err := stream.Next()
 			if err != nil {
 				// A record that cannot be read is skipped; the stream goes on after it.
-				if _, unreadable := errors.AsType[*ostrace.ParseError](err); unreadable {
+				if unreadable(err) {
 					continue
 				}
 				break
 			}
-			if entry.Level.Rank() < least.Rank() {
+			if isHangRisk(entry.Subsystem, entry.Image) {
+				log := logOfEntry(&entry)
+				text, place := r.manager.hangRisk(entry.Message)
+				log.Function, log.File, log.Line = place.Function, place.File, place.Line
+				r.log.add(KindLog, text, func(event *Event) { event.Level, event.Source, event.Log = entry.Level.String(), log.source(), log })
+				continue
+			}
+			if isHang(entry.Subsystem, entry.Message) {
+				log := logOfEntry(&entry)
+				r.log.add(KindLog, entry.Message, func(event *Event) { event.Level, event.Source, event.Log = entry.Level.String(), log.source(), log })
+				continue
+			}
+			if risksOnly || entry.Level.Rank() < least.Rank() {
 				continue
 			}
 			quiet := systemLibrary(entry.Image) && entry.Level.Rank() < errorLevel.Rank()
@@ -567,10 +648,7 @@ func (r *Run) streamLog(least ostrace.Level, system bool) {
 			if r.duplicate(&r.recentOutput, &r.recentLog, entry.Message) {
 				continue
 			}
-			log := &Log{
-				Subsystem: entry.Subsystem, Category: entry.Category, Library: path.Base(entry.Image), Thread: entry.Thread,
-				Activity: entry.Activity, Logged: entry.Time, Issue: entry.Subsystem == runtimeIssues,
-			}
+			log := logOfEntry(&entry)
 			r.place(log, entry.ImageUUID.String(), uint64(entry.ImageOffset))
 			// The event keeps the time it arrived, as the output does, so the two read in
 			// order; the device's clock differs from this computer's.
@@ -649,7 +727,9 @@ func (r *Run) finish(outcome string) {
 	go func() {
 		// The streams are read on while the crash report is looked for, for what was still
 		// on its way.
-		r.findCrash()
+		if r.tellWhy(r.ctx) {
+			r.findCrash()
+		}
 		time.Sleep(500 * time.Millisecond)
 		r.close()
 	}()
@@ -660,6 +740,10 @@ func (r *Run) finish(outcome string) {
 // times of late: 2 s at first and up to 25 s after a dozen crashes (iPhone18,2, iOS 27.0.1).
 // A process that did not crash is looked for as long, so the looks thin out.
 var crashWaits = []time.Duration{time.Second, time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 14 * time.Second}
+
+// crashRefused is after which look the device's log is asked whether a report was refused: a report
+// that is written is mostly there before.
+const crashRefused = 2
 
 // findCrash looks for the crash report of the run's process, and adds its summary.
 func (r *Run) findCrash() bool {
@@ -683,7 +767,7 @@ func (r *Run) findCrash() bool {
 				return true
 			}
 		}
-		if attempt == len(crashWaits) {
+		if attempt == len(crashWaits) || attempt == crashRefused && r.tellUnwritten(ctx) {
 			return false
 		}
 		select {

@@ -10,7 +10,6 @@ import (
 
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/swipt-automation/swipt/internal/debugger"
-	"github.com/swipt-automation/swipt/internal/lldb"
 	"github.com/swipt-automation/swipt/internal/views"
 )
 
@@ -190,7 +189,7 @@ func (l *LLDB) viewHierarchy(ctx context.Context, request debugger.HierarchyRequ
 const memoryPart = 1 << 20
 
 // readMemory reads the process's memory through the adapter.
-func readMemory(ctx context.Context, adapter *lldb.Adapter, address uint64, length int) ([]byte, error) {
+func readMemory(ctx context.Context, adapter debugAdapter, address uint64, length int) ([]byte, error) {
 	data := make([]byte, 0, length)
 	for len(data) < length {
 		body, err := adapter.Request(ctx, "readMemory", map[string]any{"memoryReference": "0x" + strconv.FormatUint(address+uint64(len(data)), 16), "count": min(memoryPart, length-len(data))})
